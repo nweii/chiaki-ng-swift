@@ -2,7 +2,7 @@ import AppKit
 import CoreText
 
 // Copies an Icon Composer document and changes it for builds made with a version tag: the artwork turns gray, with the
-// tag in lime under it. The gray already sets these builds apart, so a leading "dev." is left off to keep the text large.
+// tag in lime under it. The gray already sets these builds apart, so a leading "dev." is left off for larger text.
 
 let arguments = CommandLine.arguments
 guard arguments.count == 4, !arguments[3].isEmpty else {
@@ -30,7 +30,7 @@ func fail(_ message: String) -> Never {
 func gray(ofLayerImage name: String) throws -> String {
     let image = source.appendingPathComponent("Assets/\(name)")
     let text = try String(contentsOf: image, encoding: .utf8)
-    guard let match = text.firstMatch(of: /fill="#([0-9A-Fa-f]{6})"/), let colour = Int(match.1, radix: 16) else {
+    guard let match = text.firstMatch(of: #/fill="\#([0-9A-Fa-f]{6})"/#), let colour = Int(match.1, radix: 16) else {
         fail("No fill colour in \(image.path)")
     }
     let red = Double(colour >> 16 & 255), green = Double(colour >> 8 & 255), blue = Double(colour & 255)
