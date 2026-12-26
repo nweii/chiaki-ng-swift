@@ -1,8 +1,8 @@
 import AppKit
 import CoreText
 
-// Copies an Icon Composer document and recolours it for builds made with a version tag: dark artwork on lime, with the
-// tag under it. The colours already set these builds apart, so a leading "dev." is left off to keep the text large.
+// Copies an Icon Composer document and changes it for builds made with a version tag: the artwork turns gray, with the
+// tag in lime under it. The gray already sets these builds apart, so a leading "dev." is left off to keep the text large.
 
 let arguments = CommandLine.arguments
 guard arguments.count == 4, !arguments[3].isEmpty else {
@@ -20,12 +20,22 @@ let labelSize: CGFloat = 185
 let widestLabel: CGFloat = 840
 let artworkScale = 0.78
 let artworkOffset = -100.0
-let background: [String: Any] = ["automatic-gradient": "srgb:0.78431,0.87843,0.20392,1.00000"]
-let foreground: [String: Any] = ["solid": "srgb:0.09020,0.14118,0.04706,1.00000"]
 
 func fail(_ message: String) -> Never {
     FileHandle.standardError.write(Data("\(message)\n".utf8))
     exit(1)
+}
+
+/// The gray a layer's own colour turns into. The power spreads the grays apart, so the shapes stay as distinct.
+func gray(ofLayerImage name: String) throws -> String {
+    let image = source.appendingPathComponent("Assets/\(name)")
+    let text = try String(contentsOf: image, encoding: .utf8)
+    guard let match = text.firstMatch(of: /fill="#([0-9A-Fa-f]{6})"/), let colour = Int(match.1, radix: 16) else {
+        fail("No fill colour in \(image.path)")
+    }
+    let red = Double(colour >> 16 & 255), green = Double(colour >> 8 & 255), blue = Double(colour & 255)
+    let luma = (0.2126 * red + 0.7152 * green + 0.0722 * blue) / 255
+    return String(format: "gray:%.5f,1.00000", pow(luma, 1.6))
 }
 
 func labelPath() -> CGPath {
@@ -81,7 +91,7 @@ guard let letters = outline.copy(using: &placement) else {
 }
 let labelImage = """
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
-  <path fill="#17240C" d="\(svgData(letters))"/>
+  <path fill="#C8E034" d="\(svgData(letters))"/>
 </svg>
 
 """
@@ -97,6 +107,9 @@ for group in groups.indices {
         fail("A group in \(document.path) has no layers")
     }
     for layer in layers.indices {
+        guard let image = layers[layer]["image-name"] as? String else {
+            fail("A layer in \(document.path) has no image")
+        }
         let position = layers[layer]["position"] as? [String: Any]
         let scale = (position?["scale"] as? NSNumber)?.doubleValue ?? 1
         let offset = (position?["translation-in-points"] as? [NSNumber])?.map(\.doubleValue) ?? [0, 0]
@@ -105,7 +118,8 @@ for group in groups.indices {
             "translation-in-points": [offset[0] * artworkScale, offset[1] * artworkScale + artworkOffset],
         ] as [String: Any]
         let specializations = layers[layer]["fill-specializations"] as? [[String: Any]] ?? []
-        layers[layer]["fill-specializations"] = [["value": foreground]] + specializations.filter { $0["appearance"] != nil }
+        let fill = ["value": ["solid": try gray(ofLayerImage: image)]] as [String: Any]
+        layers[layer]["fill-specializations"] = [fill] + specializations.filter { $0["appearance"] != nil }
     }
     groups[group]["layers"] = layers
 }
@@ -122,11 +136,10 @@ labelGroup["translucency"] = ["enabled": false, "value": 0.4] as [String: Any]
 labelGroup["layers"] = [[
     "name": "label",
     "image-name": "label.svg",
-    "fill-specializations": [["value": foreground], ["appearance": "tinted", "value": "system-light"]],
+    "fill-specializations": [["appearance": "tinted", "value": "system-light"]],
 ] as [String: Any]]
 groups.insert(labelGroup, at: 0)
 icon["groups"] = groups
-icon["fill"] = background
 
 try? FileManager.default.removeItem(at: output)
 try FileManager.default.copyItem(at: source, to: output)
