@@ -1,8 +1,8 @@
 import AppKit
 import CoreText
 
-// Copies an Icon Composer document and adds a label pill under the artwork, for builds made with a version tag.
-// The label is cut out of the pill, so it stays readable however the system colours the icon.
+// Copies an Icon Composer document and recolours it for builds made with a version tag: dark artwork on lime, with the
+// tag under it. The colours already set these builds apart, so a leading "dev." is left off to keep the text large.
 
 let arguments = CommandLine.arguments
 guard arguments.count == 4, !arguments[3].isEmpty else {
@@ -11,16 +11,17 @@ guard arguments.count == 4, !arguments[3].isEmpty else {
 }
 let source = URL(fileURLWithPath: arguments[1])
 let output = URL(fileURLWithPath: arguments[2])
-let label = arguments[3].uppercased()
+let tag = arguments[3].uppercased()
+let label = tag.hasPrefix("DEV.") && tag.count > 4 ? String(tag.dropFirst(4)) : tag
 
 let canvas: CGFloat = 1024
-let pillHeight: CGFloat = 190
-let pillCentre: CGFloat = 825
-let pillPadding: CGFloat = 66
-let tightestPadding: CGFloat = 44
-let widestPill: CGFloat = 912
+let labelCentre: CGFloat = 825
+let labelSize: CGFloat = 185
+let widestLabel: CGFloat = 840
 let artworkScale = 0.78
 let artworkOffset = -100.0
+let background: [String: Any] = ["automatic-gradient": "srgb:0.78431,0.87843,0.20392,1.00000"]
+let foreground: [String: Any] = ["solid": "srgb:0.09020,0.14118,0.04706,1.00000"]
 
 func fail(_ message: String) -> Never {
     FileHandle.standardError.write(Data("\(message)\n".utf8))
@@ -29,7 +30,7 @@ func fail(_ message: String) -> Never {
 
 func labelPath() -> CGPath {
     let text = NSAttributedString(string: label, attributes: [
-        .font: NSFont.systemFont(ofSize: 129, weight: .heavy),
+        .font: NSFont.systemFont(ofSize: labelSize, weight: .heavy),
         .kern: 7,
     ])
     let path = CGMutablePath()
@@ -71,29 +72,16 @@ func svgData(_ path: CGPath) -> String {
 
 let outline = labelPath()
 let bounds = outline.boundingBoxOfPath
-// A long label gives up its side padding before it gets smaller.
-let shrink = min(1, (widestPill - 2 * tightestPadding) / bounds.width)
-var placement = CGAffineTransform(translationX: canvas / 2, y: pillCentre)
+let shrink = min(1, widestLabel / bounds.width)
+var placement = CGAffineTransform(translationX: canvas / 2, y: labelCentre)
     .scaledBy(x: shrink, y: -shrink)
     .translatedBy(x: -bounds.midX, y: -bounds.midY)
 guard let letters = outline.copy(using: &placement) else {
     fail("Could not place the label")
 }
-let pillWidth = min(widestPill, max(pillHeight, bounds.width * shrink + 2 * pillPadding))
-let pill = CGPath(
-    roundedRect: CGRect(
-        x: (canvas - pillWidth) / 2,
-        y: pillCentre - pillHeight / 2,
-        width: pillWidth,
-        height: pillHeight
-    ),
-    cornerWidth: pillHeight / 2,
-    cornerHeight: pillHeight / 2,
-    transform: nil
-)
-let badge = """
+let labelImage = """
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
-  <path fill="#C8E034" fill-rule="evenodd" d="\(svgData(pill.subtracting(letters)))"/>
+  <path fill="#17240C" d="\(svgData(letters))"/>
 </svg>
 
 """
@@ -116,29 +104,32 @@ for group in groups.indices {
             "scale": scale * artworkScale,
             "translation-in-points": [offset[0] * artworkScale, offset[1] * artworkScale + artworkOffset],
         ] as [String: Any]
+        let specializations = layers[layer]["fill-specializations"] as? [[String: Any]] ?? []
+        layers[layer]["fill-specializations"] = [["value": foreground]] + specializations.filter { $0["appearance"] != nil }
     }
     groups[group]["layers"] = layers
 }
-// The system lights each group as one piece of glass, so the pill needs its own to leave the artwork's shading alone.
+// The system lights each group as one piece of glass, so the label needs its own to leave the artwork's shading alone.
 // An icon can have four groups. The back two, the cross and the square, share a row and don't overlap, so they can
 // share one.
 if groups.count == 4 {
     let back = groups.removeLast()
     groups[2]["layers"] = (groups[2]["layers"] as? [[String: Any]] ?? []) + (back["layers"] as? [[String: Any]] ?? [])
 }
-var badgeGroup = groups[0]
-badgeGroup["name"] = "Badge"
-badgeGroup["translucency"] = ["enabled": false, "value": 0.4] as [String: Any]
-badgeGroup["layers"] = [[
-    "name": "badge",
-    "image-name": "badge.svg",
-    "fill-specializations": [["appearance": "tinted", "value": "system-light"]],
+var labelGroup = groups[0]
+labelGroup["name"] = "Label"
+labelGroup["translucency"] = ["enabled": false, "value": 0.4] as [String: Any]
+labelGroup["layers"] = [[
+    "name": "label",
+    "image-name": "label.svg",
+    "fill-specializations": [["value": foreground], ["appearance": "tinted", "value": "system-light"]],
 ] as [String: Any]]
-groups.insert(badgeGroup, at: 0)
+groups.insert(labelGroup, at: 0)
 icon["groups"] = groups
+icon["fill"] = background
 
 try? FileManager.default.removeItem(at: output)
 try FileManager.default.copyItem(at: source, to: output)
 try JSONSerialization.data(withJSONObject: icon, options: [.prettyPrinted, .sortedKeys])
     .write(to: output.appendingPathComponent("icon.json"))
-try Data(badge.utf8).write(to: output.appendingPathComponent("Assets/badge.svg"))
+try Data(labelImage.utf8).write(to: output.appendingPathComponent("Assets/label.svg"))
