@@ -15,9 +15,10 @@ let label = arguments[3].uppercased()
 
 let canvas: CGFloat = 1024
 let pillHeight: CGFloat = 190
-let pillCentre: CGFloat = 809
+let pillCentre: CGFloat = 825
 let pillPadding: CGFloat = 66
-let widestPill: CGFloat = 880
+let tightestPadding: CGFloat = 44
+let widestPill: CGFloat = 944
 let artworkScale = 0.78
 let artworkOffset = -100.0
 
@@ -70,14 +71,15 @@ func svgData(_ path: CGPath) -> String {
 
 let outline = labelPath()
 let bounds = outline.boundingBoxOfPath
-let shrink = min(1, (widestPill - 2 * pillPadding) / bounds.width)
+// A long label gives up its side padding before it gets smaller.
+let shrink = min(1, (widestPill - 2 * tightestPadding) / bounds.width)
 var placement = CGAffineTransform(translationX: canvas / 2, y: pillCentre)
     .scaledBy(x: shrink, y: -shrink)
     .translatedBy(x: -bounds.midX, y: -bounds.midY)
 guard let letters = outline.copy(using: &placement) else {
     fail("Could not place the label")
 }
-let pillWidth = max(pillHeight, bounds.width * shrink + 2 * pillPadding)
+let pillWidth = min(widestPill, max(pillHeight, bounds.width * shrink + 2 * pillPadding))
 let pill = CGPath(
     roundedRect: CGRect(
         x: (canvas - pillWidth) / 2,
