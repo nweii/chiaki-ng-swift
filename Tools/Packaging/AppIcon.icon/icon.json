@@ -1,0 +1,157 @@
+{
+  "fill" : "system-dark",
+  "groups" : [
+    {
+      "layers" : [
+        {
+          "fill-specializations" : [
+            {
+              "appearance" : "tinted",
+              "value" : "system-light"
+            }
+          ],
+          "image-name" : "5-apple.svg",
+          "name" : "apple",
+          "position" : {
+            "scale" : 1,
+            "translation-in-points" : [
+              0,
+              -21
+            ]
+          }
+        },
+        {
+          "fill-specializations" : [
+            {
+              "appearance" : "tinted",
+              "value" : {
+                "solid" : "gray:0.75000,1.00000"
+              }
+            }
+          ],
+          "image-name" : "4-leaf.svg",
+          "name" : "leaf",
+          "position" : {
+            "scale" : 1,
+            "translation-in-points" : [
+              0,
+              -21
+            ]
+          }
+        }
+      ],
+      "name" : "Apple",
+      "shadow" : {
+        "kind" : "layer-color",
+        "opacity" : 0.33
+      },
+      "specular" : true,
+      "translucency" : {
+        "enabled" : true,
+        "value" : 0.4
+      }
+    },
+    {
+      "layers" : [
+        {
+          "fill-specializations" : [
+            {
+              "appearance" : "tinted",
+              "value" : {
+                "automatic-gradient" : "extended-gray:0.75000,1.00000"
+              }
+            }
+          ],
+          "image-name" : "3-triangle.svg",
+          "name" : "triangle",
+          "position" : {
+            "scale" : 1,
+            "translation-in-points" : [
+              0,
+              -22
+            ]
+          }
+        }
+      ],
+      "name" : "Triangle",
+      "shadow" : {
+        "kind" : "layer-color",
+        "opacity" : 0.33
+      },
+      "specular" : true,
+      "translucency" : {
+        "enabled" : true,
+        "value" : 0.4
+      }
+    },
+    {
+      "layers" : [
+        {
+          "fill-specializations" : [
+            {
+              "appearance" : "tinted",
+              "value" : {
+                "automatic-gradient" : "extended-gray:0.75000,1.00000"
+              }
+            }
+          ],
+          "image-name" : "2-cross.svg",
+          "name" : "cross",
+          "position" : {
+            "scale" : 1,
+            "translation-in-points" : [
+              0,
+              -3
+            ]
+          }
+        }
+      ],
+      "name" : "Cross",
+      "shadow" : {
+        "kind" : "layer-color",
+        "opacity" : 0.33
+      },
+      "specular" : true,
+      "translucency" : {
+        "enabled" : true,
+        "value" : 0.4
+      }
+    },
+    {
+      "layers" : [
+        {
+          "fill-specializations" : [
+            {
+              "appearance" : "tinted",
+              "value" : {
+                "automatic-gradient" : "extended-gray:0.75000,1.00000"
+              }
+            }
+          ],
+          "image-name" : "1-square.svg",
+          "name" : "square",
+          "position" : {
+            "scale" : 1,
+            "translation-in-points" : [
+              0,
+              -3
+            ]
+          }
+        }
+      ],
+      "name" : "Square",
+      "shadow" : {
+        "kind" : "layer-color",
+        "opacity" : 0.33
+      },
+      "specular" : true,
+      "translucency" : {
+        "enabled" : true,
+        "value" : 0.4
+      }
+    }
+  ],
+  "supported-platforms" : {
+    "squares" : "shared"
+  }
+}
