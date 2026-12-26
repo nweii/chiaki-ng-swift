@@ -14,7 +14,7 @@ let output = URL(fileURLWithPath: arguments[2])
 let label = arguments[3].uppercased()
 
 let canvas: CGFloat = 1024
-let pillHeight: CGFloat = 170
+let pillHeight: CGFloat = 190
 let pillCentre: CGFloat = 809
 let pillPadding: CGFloat = 66
 let widestPill: CGFloat = 880
@@ -28,7 +28,7 @@ func fail(_ message: String) -> Never {
 
 func labelPath() -> CGPath {
     let text = NSAttributedString(string: label, attributes: [
-        .font: NSFont.systemFont(ofSize: 116, weight: .heavy),
+        .font: NSFont.systemFont(ofSize: 129, weight: .heavy),
         .kern: 7,
     ])
     let path = CGMutablePath()
