@@ -18,7 +18,7 @@ let pillHeight: CGFloat = 190
 let pillCentre: CGFloat = 825
 let pillPadding: CGFloat = 66
 let tightestPadding: CGFloat = 44
-let widestPill: CGFloat = 944
+let widestPill: CGFloat = 912
 let artworkScale = 0.78
 let artworkOffset = -100.0
 
