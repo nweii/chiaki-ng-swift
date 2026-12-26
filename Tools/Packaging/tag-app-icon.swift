@@ -115,16 +115,24 @@ for group in groups.indices {
             "translation-in-points": [offset[0] * artworkScale, offset[1] * artworkScale + artworkOffset],
         ] as [String: Any]
     }
-    if group == 0 {
-        // Icon Composer allows four groups, so the pill joins the front one instead of adding a fifth.
-        layers.insert([
-            "name": "badge",
-            "image-name": "badge.svg",
-            "fill-specializations": [["appearance": "tinted", "value": "system-light"]],
-        ], at: 0)
-    }
     groups[group]["layers"] = layers
 }
+// The system lights each group as one piece of glass, so the pill needs its own to leave the artwork's shading alone.
+// An icon can have four groups. The back two, the cross and the square, share a row and don't overlap, so they can
+// share one.
+if groups.count == 4 {
+    let back = groups.removeLast()
+    groups[2]["layers"] = (groups[2]["layers"] as? [[String: Any]] ?? []) + (back["layers"] as? [[String: Any]] ?? [])
+}
+var badgeGroup = groups[0]
+badgeGroup["name"] = "Badge"
+badgeGroup["translucency"] = ["enabled": false, "value": 0.4] as [String: Any]
+badgeGroup["layers"] = [[
+    "name": "badge",
+    "image-name": "badge.svg",
+    "fill-specializations": [["appearance": "tinted", "value": "system-light"]],
+] as [String: Any]]
+groups.insert(badgeGroup, at: 0)
 icon["groups"] = groups
 
 try? FileManager.default.removeItem(at: output)
