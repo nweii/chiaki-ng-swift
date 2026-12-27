@@ -1,43 +1,5 @@
 {
-  "fill-specializations" : [
-    {
-      "value" : {
-        "linear-gradient" : [
-          "srgb:0.10000,0.14500,0.19000,1.00000",
-          "srgb:0.05500,0.07500,0.10000,1.00000"
-        ],
-        "orientation" : {
-          "start" : {
-            "x" : 0.5,
-            "y" : 0
-          },
-          "stop" : {
-            "x" : 0.5,
-            "y" : 1
-          }
-        }
-      }
-    },
-    {
-      "appearance" : "dark",
-      "value" : {
-        "linear-gradient" : [
-          "srgb:0.10000,0.14500,0.19000,1.00000",
-          "srgb:0.05500,0.07500,0.10000,1.00000"
-        ],
-        "orientation" : {
-          "start" : {
-            "x" : 0.5,
-            "y" : 0
-          },
-          "stop" : {
-            "x" : 0.5,
-            "y" : 1
-          }
-        }
-      }
-    }
-  ],
+  "fill" : "system-dark",
   "groups" : [
     {
       "layers" : [
