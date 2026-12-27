@@ -10,27 +10,8 @@
               "value" : "system-light"
             }
           ],
-          "image-name" : "5-apple.svg",
-          "name" : "apple",
-          "position" : {
-            "scale" : 1,
-            "translation-in-points" : [
-              0,
-              -21
-            ]
-          }
-        },
-        {
-          "fill-specializations" : [
-            {
-              "appearance" : "tinted",
-              "value" : {
-                "solid" : "gray:0.75000,1.00000"
-              }
-            }
-          ],
-          "image-name" : "4-leaf.svg",
-          "name" : "leaf",
+          "image-name" : "4-circle.svg",
+          "name" : "circle",
           "position" : {
             "scale" : 1,
             "translation-in-points" : [
@@ -40,7 +21,7 @@
           }
         }
       ],
-      "name" : "Apple",
+      "name" : "Circle",
       "shadow" : {
         "kind" : "layer-color",
         "opacity" : 0.33
