@@ -147,8 +147,6 @@ struct StreamDiagnosticsReport: Equatable {
 
     /// Placeholder shown when a value is not available.
     static let unavailable = "–"
-    /// Fraction of the display's EDR headroom content may use before highlights are compressed.
-    static let headroomTarget = 0.95
 
     /// Latest telemetry the report describes.
     let telemetry: StreamTelemetry
@@ -363,6 +361,9 @@ extension StreamDiagnosticsReport {
     var stages: [Stage] {
         [networkStage, assemblyStage, decodeStage, renderStage, displayStage]
     }
+
+    /// How many pipeline stages there are, known without building them.
+    static let stageCount = 5
 
     /// Worst health rating across all stages.
     var overallTone: Tone {
@@ -703,6 +704,16 @@ extension StreamDiagnosticsReport {
         return sections
     }
 
+    /// How many sections the full statistics show, known without building them, so the panel's layout can go by
+    /// it.
+    var fullSectionCount: Int {
+        4 + (lightMeasured
+            ? 1
+            : 0) + (serverMeasured
+            ? 1
+            : 0)
+    }
+
     /// Network section with bitrate, throughput, jitter, packet counters, drops, errors and traffic marking
     /// where available.
     var networkSection: Section {
@@ -793,6 +804,20 @@ extension StreamDiagnosticsReport {
                 .playbackDiagnosticsFramesPerSecond(value: oneDecimal(telemetry.generatedFPS))
             ), at: 3)
             rows.append(Row(.playbackDiagnosticsRowGeneratedDrops, counter(stats.generatedDrops)))
+        }
+        if stats.presentTiming.sequence > 0 {
+            // From reaching the surface to the screen, and from reaching the player to the first frame showing
+            // its motion, which includes generating frames
+            rows.append(Row(
+                .playbackDiagnosticsRowToScreen,
+                millisecondsValue(stats.presentTiming.meanMilliseconds)
+            ))
+            if stats.presentTiming.firstMotionMeanMilliseconds > 0 {
+                rows.append(Row(
+                    .playbackDiagnosticsRowFirstMotion,
+                    millisecondsValue(stats.presentTiming.firstMotionMeanMilliseconds)
+                ))
+            }
         }
         if stats.gpuError != 0 {
             rows.append(Row(.playbackDiagnosticsRowGpuError, .verbatim(String(stats.gpuError)), .bad))
@@ -951,15 +976,18 @@ extension StreamDiagnosticsReport {
             return .playbackDiagnosticsHdrActive
         }
         let peak = String(Int(stats.contentPeakNits.rounded()))
-        let streamPeak = stats.toneMapSource == 1
-        switch (compressesHighlights, streamPeak) {
-        case (false, true):
+        switch (ToneMapSource(rawValue: stats.toneMapSource) ?? .assumed, compressesHighlights) {
+        case (.stream, false):
             return .playbackDiagnosticsHdrStreamPeakFits(peak: peak)
-        case (false, false):
-            return .playbackDiagnosticsHdrDefaultPeakFits(peak: peak)
-        case (true, true):
+        case (.stream, true):
             return .playbackDiagnosticsHdrStreamPeakCompressed(peak: peak)
-        case (true, false):
+        case (.measured, false):
+            return .playbackDiagnosticsHdrMeasuredPeakFits(peak: peak)
+        case (.measured, true):
+            return .playbackDiagnosticsHdrMeasuredPeakCompressed(peak: peak)
+        case (.assumed, false):
+            return .playbackDiagnosticsHdrDefaultPeakFits(peak: peak)
+        case (.assumed, true):
             return .playbackDiagnosticsHdrDefaultPeakCompressed(peak: peak)
         }
     }
@@ -970,7 +998,7 @@ extension StreamDiagnosticsReport {
             ? stats.referenceWhiteNits
             : PictureAdjustments.referenceWhiteNits
         return stats.contentPeakNits / white
-            > stats.displayMaximumEDR * Self.headroomTarget
+            > toneMapHeadroom
     }
 
     /// Bit depth and colour gamut of the video.
@@ -1101,6 +1129,35 @@ extension StreamDiagnosticsReport {
     }
 
     /// The latest statistics the report describes.
+    /// What showing the statistics over the picture costs while they do: the system then blends every frame, so
+    /// the times read higher than the stream's own, most of all without V-Sync. `nil` when they are drawn into the
+    /// picture or hidden.
+    /// What showing the picture in a window costs on a Mac: the system then blends every frame with the desktop, so
+    /// the times read higher than in full screen. `nil` in full screen.
+    var windowedNote: LocalizedStringResource? {
+        stats.windowed
+            ? .playbackDiagnosticsWindowed
+            : nil
+    }
+
+    /// That the statistics, to be drawn into the picture, show over it instead, over the bars beside the picture or
+    /// while no frames are drawn, so the times read higher, and how to have them drawn in. `nil` while they are
+    /// drawn into it.
+    var notDrawnInNote: LocalizedStringResource? {
+        stats.statisticsOverPicture
+            ? .playbackDiagnosticsNotDrawnIn
+            : nil
+    }
+
+    var overPictureNote: LocalizedStringResource? {
+        guard stats.statisticsOverPicture else {
+            return nil
+        }
+        return stats.presentation == .immediate
+            ? .playbackDiagnosticsOverPictureVsyncOff
+            : .playbackDiagnosticsOverPicture
+    }
+
     var stats: RenderStatistics {
         telemetry.statistics
     }

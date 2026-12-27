@@ -13,6 +13,23 @@ extension StreamMenuOverlay {
         }
         var configuration = store.draft
         switch control {
+        case .pictureGenerated:
+            guard frameGenerationEligible else {
+                return true
+            }
+            if configuration.presentationFrameRate == .generated120 {
+                configuration.presentationFrameRate = .source
+            } else {
+                // The app picks the rate, so one chosen before there was a switch is forgotten
+                FrameGenerationSwitch.noteTurnedOn()
+                configuration.presentationFrameRate = .generated120
+                configuration.generatedFrameRate = nil
+            }
+        case .pictureVsync:
+            configuration.vsync?.toggle()
+        case .diagnosticsInPicture:
+            store.send(.diagnostics(.selectInPicture(!store.diagnostics.appearance.inPicture)))
+            return true
         case .soundAudio3D:
             guard store.audio3DDisabledReason == nil else {
                 return true
@@ -102,9 +119,10 @@ extension StreamMenuOverlay {
                 zoom: configuration.videoFit.zoom + Double(offset) * 0.05
             )
         case .streamBitrate:
+            let range = configuration.launchOptions.bitrates?.range ?? StreamProfile.bitrateRange
             configuration.launch.bitrateMbps = min(
-                StreamProfile.bitrateRange.upperBound,
-                max(StreamProfile.bitrateRange.lowerBound, configuration.launch.bitrateMbps + offset)
+                range.upperBound,
+                max(range.lowerBound, configuration.launch.bitrateMbps + offset)
             )
         case .soundVolume:
             configuration.volume = SoundSettings(volume: configuration.volume + Double(offset) * 0.05)
@@ -171,24 +189,11 @@ extension StreamMenuOverlay {
             )
         case .pictureUpscaler:
             configuration.upscaler = cycled(configuration.upscaler, in: VideoUpscaler.allCases, by: offset)
-        case .pictureGenerated:
-            guard frameGenerationEligible else {
-                return true
+        case .pictureFrameDelivery:
+            guard configuration.framePacing != nil, configuration.vsync != false else {
+                return false
             }
-            let fps = configuration.sourceFPS
-            let choice = cycled(
-                FrameRateChoice.chosen(
-                    presentation: configuration.presentationFrameRate,
-                    generatedRate: configuration.generatedFrameRate,
-                    fps: fps
-                ),
-                in: FrameRateChoice.choices(fps: fps),
-                by: offset
-            )
-            choice.apply(
-                to: &configuration.presentationFrameRate,
-                generatedRate: &configuration.generatedFrameRate
-            )
+            configuration.framePacing?.toggle()
         case .voiceChannel:
             guard let voiceChat, voiceChat.shown else {
                 return false

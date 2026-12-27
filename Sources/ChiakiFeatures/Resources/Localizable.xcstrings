@@ -15409,19 +15409,36 @@
         }
       }
     },
+    "mobile.picture.frameGeneration" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Frame Generation"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "帧生成"
+          }
+        }
+      }
+    },
     "mobile.picture.frameGenerationFooter" : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Frame generation requires supported hardware and a %(rate)lld Hz display."
+            "value" : "Generated frames are shown up to the display's refresh rate, at most 240 fps, and fewer when the device can't keep up. Needs supported hardware and a display of at least %(rate)lld Hz."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "帧生成需要受支持的硬件和 %(rate)lld Hz 显示器。"
+            "value" : "生成的帧最高按显示器刷新率显示（最多 240 fps），设备跟不上时会减少。需要受支持的硬件和至少 %(rate)lld Hz 的显示器。"
           }
         }
       }
@@ -15626,57 +15643,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "画质设置"
-          }
-        }
-      }
-    },
-    "mobile.picture.presentationFrameRate" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Presentation Frame Rate"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "呈现帧率"
-          }
-        }
-      }
-    },
-    "mobile.picture.presentationGenerated" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%(fps)lld fps (%(factor)lld×)"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%(fps)lld fps（%(factor)lld×）"
-          }
-        }
-      }
-    },
-    "mobile.picture.presentationNative" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%(fps)lld fps (native)"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%(fps)lld fps（原生）"
           }
         }
       }
@@ -22012,13 +21978,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "PQ input with EDR active, compressing highlights above the screen for a default %(peak)@ nit peak"
+            "value" : "PQ input with EDR active: nothing above %(peak)@ nits measured, so highlights above the screen are compressed for that peak"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "PQ 输入、EDR 已启用，正在压缩超出屏幕能力的高光，默认峰值亮度 %(peak)@ nit"
+            "value" : "PQ 输入、EDR 已启用：测得亮度未超过 %(peak)@ nit，因此按该峰值亮度压缩超出屏幕能力的高光"
           }
         }
       }
@@ -22029,13 +21995,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "PQ input with EDR active, a default %(peak)@ nit peak fits the screen"
+            "value" : "PQ input with EDR active: nothing above %(peak)@ nits measured, so that peak is assumed and fits the screen"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "PQ 输入、EDR 已启用，默认峰值亮度 %(peak)@ nit 未超出屏幕能力"
+            "value" : "PQ 输入、EDR 已启用：测得亮度未超过 %(peak)@ nit，因此假定该峰值亮度，未超出屏幕能力"
           }
         }
       }
@@ -22386,30 +22352,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "MaxCLL"
+            "value" : "Stream MaxCLL"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "MaxCLL"
-          }
-        }
-      }
-    },
-    "playback.diagnostics.legendNearPeak" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Near 1000 nits"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "接近 1000 尼特"
+            "value" : "串流 MaxCLL"
           }
         }
       }
@@ -22920,6 +22869,23 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "错误"
+          }
+        }
+      }
+    },
+    "playback.diagnostics.rowFirstMotion" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "First motion"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "首次运动"
           }
         }
       }
@@ -23668,6 +23634,23 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "时间"
+          }
+        }
+      }
+    },
+    "playback.diagnostics.rowToScreen" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "To screen"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "到屏幕"
           }
         }
       }
@@ -28893,6 +28876,23 @@
         }
       }
     },
+    "playback.menu.pictureFrameGeneration" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Frame Generation"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "帧生成"
+          }
+        }
+      }
+    },
     "playback.menu.pictureFrameGenerationHdr" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -28927,20 +28927,19 @@
         }
       }
     },
-    "playback.menu.pictureFrameRate" : {
-      "comment" : "Title of the stream menu's choice between the stream's own frame rate and a rate generated frames are shown at.",
+    "playback.menu.pictureTimingFrameGeneration" : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Frame Rate"
+            "value" : "While frames are generated, they always wait for the refresh and are paced evenly. These apply whenever frames are not generated."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "帧率"
+            "value" : "生成帧时，帧始终等待刷新并均匀分配。这些设置在未生成帧时生效。"
           }
         }
       }
@@ -29274,13 +29273,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "HDR heatmap shows luminance bands. Highlight clipping isolates extended-range and near-clip pixels."
+            "value" : "HDR heatmap shows luminance bands. Highlight clipping marks pixels above SDR white and pixels brighter than the screen can show."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "HDR 热图显示亮度带。高光剪切可分离扩展范围与接近剪切的像素。"
+            "value" : "HDR 热力图显示亮度分段。高光裁切标出高于 SDR 白色的像素，以及超出屏幕显示能力的像素。"
           }
         }
       }
@@ -39688,19 +39687,36 @@
         }
       }
     },
+    "settings.picture.frameGeneration" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Frame generation"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "帧生成"
+          }
+        }
+      }
+    },
     "settings.picture.frameGenerationFooter" : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Frame generation requires supported hardware and a %(refreshRate)lld Hz display."
+            "value" : "Generated frames are shown up to the display's refresh rate, at most 240 fps, and fewer when the device can't keep up. Needs supported hardware and a display of at least %(refreshRate)lld Hz."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "帧生成需要受支持的硬件和 %(refreshRate)lld Hz 显示器。"
+            "value" : "生成的帧最高按显示器刷新率显示（最多 240 fps），设备跟不上时会减少。需要受支持的硬件和至少 %(refreshRate)lld Hz 的显示器。"
           }
         }
       }
@@ -39745,13 +39761,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Full screen lets macOS turn on Game Mode, which doubles the Bluetooth rate for wireless controllers and gives DualSense haptics over Bluetooth more headroom."
+            "value" : "Full screen lets macOS show each frame directly instead of blending it with the desktop, which saves one to two refreshes of delay, and turn on Game Mode, which doubles the Bluetooth rate for wireless controllers and gives DualSense haptics over Bluetooth more headroom."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "全屏可让 macOS 开启游戏模式，使无线控制器的 Bluetooth 速率翻倍，并为通过 Bluetooth 连接的 DualSense 震动反馈提供更大余量。"
+            "value" : "全屏时 macOS 可直接显示每一帧，而不必与桌面合成，可减少一到两次刷新的延迟；还能开启游戏模式，使无线控制器的 Bluetooth 速率翻倍，并为通过 Bluetooth 连接的 DualSense 震动反馈提供更大余量。"
           }
         }
       }
@@ -39909,40 +39925,6 @@
         }
       }
     },
-    "settings.picture.presentationFrameRate" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Presentation frame rate"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "呈现帧率"
-          }
-        }
-      }
-    },
-    "settings.picture.presentationGenerated" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%(fps)lld fps (%(factor)lld×)"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%(fps)lld fps（%(factor)lld×）"
-          }
-        }
-      }
-    },
     "settings.picture.presentationHdrFooter" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -39956,23 +39938,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "HDR 串流以原生帧率播放；帧生成适用于标准动态范围串流。"
-          }
-        }
-      }
-    },
-    "settings.picture.presentationNative" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%(fps)lld fps (native)"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%(fps)lld fps（原生）"
           }
         }
       }
@@ -43815,6 +43780,245 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "%(rarity)@，%(rate)@%% 的玩家已获得"
+          }
+        }
+      }
+    },
+    "playback.menu.statisticsInPicture" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Draw into the picture"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "绘制到画面中"
+          }
+        }
+      }
+    },
+    "playback.menu.statisticsInPictureDetail" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Shown over the picture, the statistics make the system blend every frame, which adds delay, most of all without V-Sync. Drawn into the picture they add none, but have no glass, and their controls are here."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "显示在画面上方时，统计信息会使系统合成每一帧，从而增加延迟，关闭垂直同步时尤为明显。绘制到画面中则不会增加延迟，但没有玻璃效果，其控制选项位于此处。"
+          }
+        }
+      }
+    },
+    "playback.diagnostics.overPictureVsyncOff" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Shown over the picture, these statistics make the system blend every frame, so frames still wait for the refresh without V-Sync: the times read about 10 ms higher than the stream's. Draw them into the picture in the stream menu to measure without this."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "显示在画面上方时，这些统计信息会使系统合成每一帧，因此即使关闭垂直同步，帧仍需等待刷新：显示的时间比串流本身高约 10 毫秒。在串流菜单中将其绘制到画面中，即可不受此影响地测量。"
+          }
+        }
+      }
+    },
+    "playback.diagnostics.overPicture" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Shown over the picture, these statistics make the system blend every frame, so the times read a few milliseconds higher than the stream's. Draw them into the picture in the stream menu to measure without this."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "显示在画面上方时，这些统计信息会使系统合成每一帧，因此显示的时间比串流本身高几毫秒。在串流菜单中将其绘制到画面中，即可不受此影响地测量。"
+          }
+        }
+      }
+    },
+    "playback.diagnostics.windowed" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "In a window, the system blends every frame with the desktop, so the times read one to two refreshes higher than in full screen."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在窗口中时，系统会将每一帧与桌面合成，因此显示的时间比全屏时高一到两次刷新。"
+          }
+        }
+      }
+    },
+    "playback.diagnostics.notDrawnIn" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Not drawn in here, so the times read higher. Move the statistics onto the picture to draw them in."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "此处未绘制到画面中，因此时间读数偏高。将统计信息移到画面上即可绘制进去。"
+          }
+        }
+      }
+    },
+    "playback.diagnostics.compactNotDrawnIn" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Not drawn in"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "未绘制到画面"
+          }
+        }
+      }
+    },
+    "playback.diagnostics.hdrMeasuredPeakFits" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "PQ input with EDR active: tone mapping follows %(peak)@ nits, the brightest measured leaving out stray pixels, which fits the screen"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "PQ 输入、EDR 已启用：色调映射按测得的最高亮度 %(peak)@ nit（不计零星像素），未超出屏幕能力"
+          }
+        }
+      }
+    },
+    "playback.diagnostics.hdrMeasuredPeakCompressed" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "PQ input with EDR active: compressing highlights above the screen for %(peak)@ nits, the brightest measured leaving out stray pixels"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "PQ 输入、EDR 已启用：正在按测得的最高亮度 %(peak)@ nit（不计零星像素）压缩超出屏幕能力的高光"
+          }
+        }
+      }
+    },
+    "playback.diagnostics.outputPeak" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Output peak"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "输出峰值"
+          }
+        }
+      }
+    },
+    "playback.diagnostics.maxOutput" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Highest output"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "最高输出"
+          }
+        }
+      }
+    },
+    "playback.diagnostics.outputValue" : {
+      "extractionState" : "manual",
+      "comment" : "An HDR output level: a multiple of SDR white, then its share of the screen's EDR headroom",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%(times)@× (%(share)@%%)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%(times)@ 倍（%(share)@%%）"
+          }
+        }
+      }
+    },
+    "playback.diagnostics.markerInOut" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%(input)@ nits in, %(times)@× SDR white out"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "输入 %(input)@ nit，输出为 SDR 白色的 %(times)@ 倍"
+          }
+        }
+      }
+    },
+    "playback.diagnostics.legendBeyondScreen" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Beyond the screen, above %(times)@× SDR white: compressed"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "超出屏幕能力（高于 SDR 白色的 %(times)@ 倍）：已压缩"
           }
         }
       }

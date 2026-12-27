@@ -239,7 +239,8 @@ private struct MobileCloudPictureFields: View {
                 resolutions: service == .psCloud
                     ? CloudPictureSettings.psCloudHeights
                     : CloudPictureSettings.psNowHeights,
-                fixedFrameRate: true
+                fixedFrameRate: true,
+                bitrates: StreamProfile.cloudBitrateRange
             )
             .disabled(!store.isEditable)
             if service == .psCloud {
@@ -409,6 +410,9 @@ private struct MobilePictureStreamGroup: View {
     /// Whether the frame rate is fixed at 60 and shown as a value instead of a menu.
     var fixedFrameRate = false
 
+    /// The bitrates the slider offers, in megabits per second.
+    var bitrates = StreamProfile.bitrateRange
+
     var body: some View {
         MobileSettingsGroup(.mobilePictureStream, footer: footer) {
             MobilePickerRow(.mobilePictureResolution, selection: $height, choices: resolutions) { value in
@@ -449,7 +453,7 @@ private struct MobilePictureStreamGroup: View {
     }
 
     private var bitrateRange: ClosedRange<Double> {
-        Double(StreamProfile.bitrateRange.lowerBound)...Double(StreamProfile.bitrateRange.upperBound)
+        Double(bitrates.lowerBound)...Double(bitrates.upperBound)
     }
 
     private var bitrateValue: Binding<Double> {
@@ -497,9 +501,9 @@ private struct MobilePictureDisplayGroup: View {
         DisplayRefreshRate.showsGeneratedFrames(sourceFPS: fps, height: height)
     }
 
-    /// The frame rate choice, as the native rate or a generated one.
-    private var frameRate: Binding<FrameRateChoice> {
-        FrameRateChoice.binding(presentation: $presentation, generatedRate: $generatedRate, fps: fps)
+    /// Whether frames are generated.
+    private var frameGeneration: Binding<Bool> {
+        FrameGenerationSwitch.binding(presentation: $presentation, generatedRate: $generatedRate)
     }
 
     var body: some View {
@@ -521,20 +525,9 @@ private struct MobilePictureDisplayGroup: View {
                     : .mobilePictureUpscalerAdvanced
             }
             .disabled(output == .disabled)
-            MobilePickerRow(
-                .mobilePicturePresentationFrameRate,
-                selection: frameRate,
-                choices: generationOffered || presentation == .generated120
-                    ? FrameRateChoice.choices(fps: fps)
-                    : [.native]
-            ) { choice in
-                switch choice {
-                case .native:
-                    .mobilePicturePresentationNative(fps: fps)
-                case .generated(let rate):
-                    .mobilePicturePresentationGenerated(fps: rate, factor: rate / max(fps, 1))
-                }
-            }
+            MobileToggleRow(.mobilePictureFrameGeneration, isOn: frameGeneration)
+                .disabled(!generationOffered && presentation == .source)
+                .accessibilityIdentifier("picture-frame-generation")
             if let fullScreen {
                 MobileToggleRow(
                     .mobilePictureFullScreen,

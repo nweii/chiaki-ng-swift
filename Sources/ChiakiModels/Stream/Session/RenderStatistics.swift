@@ -231,8 +231,14 @@ public struct RenderStatistics: Equatable, Sendable {
     public var bt2020 = false
     /// Whether the layer presents in HDR.
     public var layerHDR = false
-    /// Where tone mapping takes the content's peak from.
+    /// Where tone mapping takes the content's peak from, as a `ToneMapSource` raw value; 0 outside HDR.
     public var toneMapSource = 0
+    /// HDR metadata found in the stream: 1 its mastering display, 2 its content light level, as SEI messages;
+    /// 4 when the decoder attached it to the frames itself.
+    public var streamHDRMetadata = 0
+    /// The types of the SEI messages the stream carried before its pictures, such as 137 for the mastering
+    /// display and 144 for the content light level, to tell what it sends.
+    public var seiTypes: [Int] = []
     /// The content's peak brightness in nits.
     public var contentPeakNits = 0.0
     /// The HDR luminance in nits drawn at standard dynamic range white.
@@ -243,10 +249,19 @@ public struct RenderStatistics: Equatable, Sendable {
     public var presentationFrameRate = 0
     /// When frames reach the screen.
     public var presentation = PresentationTiming.synced
+    /// Whether the statistics show over the picture, so the system composites every frame and frames wait for the
+    /// refresh even without V-Sync.
+    public var statisticsOverPicture = false
+    /// Whether a Mac shows the picture in a window rather than full screen, so the system composites every frame.
+    public var windowed = false
     /// The display's maximum refresh rate.
     public var displayMaximumFPS = 0
     /// The display's current EDR headroom.
     public var displayMaximumEDR = 0.0
+
+    /// The headroom tone mapping fills, where 1 is SDR white: all the screen shows now, or what a reference display
+    /// reproduces without tone mapping of its own.
+    public var toneMapHeadroom = 0.0
     /// The EDR headroom the display could reach, which can exceed ``displayMaximumEDR`` while macOS
     /// holds headroom back.
     public var displayPotentialEDR = 0.0
@@ -318,6 +333,22 @@ public struct StreamLightLevels: Equatable, Sendable {
     /// The brightest pixel of the window, in nits.
     public var maxCLL = 0.0
 
+    /// The brightest channel the picture sends to the screen in the last measured frame, after tone mapping, where 1 is
+    /// SDR white.
+    public var outputPeak = 0.0
+
+    /// The brightest channel the picture sends to the screen in the window, where 1 is SDR white.
+    public var maxOutput = 0.0
+
+    /// The luminance the picture sends to the screen at the brightness marker, where 1 is SDR white.
+    public var markerOutput = 0.0
+
+    /// The output peak of the last measured frame as a share of the headroom tone mapping filled for it, in percent.
+    public var outputShare = 0.0
+
+    /// The highest output peak of the window as a share of the headroom tone mapping filled for it, in percent.
+    public var maxOutputShare = 0.0
+
     /// The brightest frame average of the window, in nits.
     public var maxFALL = 0.0
 
@@ -351,27 +382,58 @@ public struct PresentTiming: Equatable, Sendable {
     public var p95Milliseconds = 0.0
     /// The fastest frame, in milliseconds.
     public var bestMilliseconds = 0.0
-    /// Gaps between presentations near 8, 17, 25 and 33 or more milliseconds.
+    /// Gaps between presentations near 8, 17, 25 and 33 or more milliseconds, between frames showing a new picture.
     public var intervals = [0, 0, 0, 0]
+    /// Shown pictures left out of the intervals for repeating the one before, as every second one does when a
+    /// 60 fps stream carries a 30 fps game.
+    public var repeats = 0
+    /// The shortest step between any two frames reaching the screen one after the other, in milliseconds: with
+    /// V-Sync, how often the screen refreshed at most, or a multiple of it when no two frames came a refresh
+    /// apart; `0` when none.
+    public var shortestStepMilliseconds = 0.0
+    /// The most refreshes a second the screen can show, for comparing the shortest step with; `0` when unknown.
+    public var screenMaximumFPS = 0
     /// Mean milliseconds queued, waiting for the render queue, waiting for the GPU, on the GPU, and from the GPU
     /// finishing to the screen, then from the display tick to the time it asked the frame to be on screen.
     public var stages = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    /// The mean time from a decoded frame reaching the player to the first frame showing its motion on screen:
+    /// a generated frame while frames are generated, the frame itself otherwise; `0` when not measured.
+    public var firstMotionMeanMilliseconds = 0.0
+    /// The 95th percentile of the time to the first frame showing a decoded frame's motion.
+    public var firstMotionP95Milliseconds = 0.0
 
     /// Creates an empty measurement.
     public init() {}
 
     /// The log text, in the form "arrival to screen mean 30.2 p95 48.4 best 19.1 ms; intervals 8/17/25/33+ ms:
-    /// 0/299/0/1", then the stages; how far ahead refresh ticks aimed is left out when frames had no ticks.
+    /// 0/299/0/1", with how many repeated pictures were left out of the intervals when any were, then the
+    /// stages; how far ahead refresh ticks aimed is left out when frames had no ticks.
     public var summary: String {
+        let left = repeats > 0
+            ? " (\(repeats) repeated pictures left out)"
+            : ""
         let text = String(
-            format: "arrival to screen mean %.1f p95 %.1f best %.1f ms; intervals 8/17/25/33+ ms: %@; "
+            format: "arrival to screen mean %.1f p95 %.1f best %.1f ms; intervals 8/17/25/33+ ms: %@%@; "
                 + "stages queued %.1f, render queue %.1f, GPU wait %.1f, GPU %.1f, to screen %.1f ms",
             meanMilliseconds, p95Milliseconds, bestMilliseconds,
-            intervals.map(String.init).joined(separator: "/"),
+            intervals.map(String.init).joined(separator: "/"), left,
             stages[0], stages[1], stages[2], stages[3], stages[4]
         )
-        return stages[5] > 0
+        let ticked = stages[5] > 0
             ? text + String(format: ", tick to target %.1f ms", stages[5])
             : text
+        let ticks = shortestStepMilliseconds > 0
+            ? ticked + String(format: "; shortest step on screen %.1f ms", shortestStepMilliseconds) + (
+                screenMaximumFPS > 0
+                    ? " (screen up to \(screenMaximumFPS) Hz)"
+                    : ""
+            )
+            : ticked
+        return firstMotionMeanMilliseconds > 0
+            ? ticks + String(
+                format: "; first motion mean %.1f p95 %.1f ms",
+                firstMotionMeanMilliseconds, firstMotionP95Milliseconds
+            )
+            : ticks
     }
 }

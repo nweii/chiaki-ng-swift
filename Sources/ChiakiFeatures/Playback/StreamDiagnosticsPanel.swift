@@ -32,6 +32,15 @@ struct StreamDiagnosticsPanel: View {
     /// The most cards the pipeline stages and the full sections lay side by side, so a narrow screen can stack
     /// them in fewer columns.
     var columns = 5
+    /// Whether the controls show: not when the player draws the panel into the picture, where they could not be
+    /// used and are in the stream menu instead.
+    var showsControls = true
+    /// Whether the note on what showing it over the picture costs shows: not in the panel drawn into the picture,
+    /// which is not over it.
+    var showsOverPictureNote = true
+    /// Whether drawing into the picture is chosen, so a panel over the picture is one that could not be drawn in,
+    /// and its note says how to have it drawn rather than to turn drawing on.
+    var inPictureChosen = false
     @Environment(\.screenLayout) private var layout
 
     var body: some View {
@@ -66,7 +75,15 @@ struct StreamDiagnosticsPanel: View {
                     .font(.callout.weight(.semibold))
                     .foregroundStyle(alert.tone.headlineColor)
             }
-            controls
+            // Too narrow for the note, it still says the choice to draw it into the picture is not in effect
+            if showsOverPictureNote, inPictureChosen, report.notDrawnInNote != nil {
+                Text(.playbackDiagnosticsCompactNotDrawnIn)
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(Tone.warning.headlineColor)
+            }
+            if showsControls {
+                controls
+            }
         }
         .padding(.leading, 16)
         .padding(.trailing, 6)
@@ -75,7 +92,8 @@ struct StreamDiagnosticsPanel: View {
     }
 
     private var detailedPanel: some View {
-        VStack(alignment: .leading, spacing: stackSpacing) {
+        let widths = widths
+        return VStack(alignment: .leading, spacing: stackSpacing) {
             header
                 .modifier(StreamDiagnosticsBlock(
                     floating: floating,
@@ -83,18 +101,18 @@ struct StreamDiagnosticsPanel: View {
                     padding: blockPadding
                 ))
             LazyVGrid(
-                columns: columns(stageColumns, width: stageCardWidth),
+                columns: columns(widths.stageColumns, width: widths.stageCard),
                 alignment: .leading,
                 spacing: Self.stageSpacing
             ) {
                 ForEach(report.stages) { stage in
-                    StreamDiagnosticsStageCard(stage: stage, floating: floating, width: stageCardWidth)
+                    StreamDiagnosticsStageCard(stage: stage, floating: floating, width: widths.stageCard)
                 }
             }
             eventStrip
                 .modifier(StreamDiagnosticsBlock(floating: floating, tone: .neutral, padding: blockPadding))
             if level == .full {
-                fullSections
+                fullSections(widths)
             }
             hdrLine
                 .modifier(StreamDiagnosticsBlock(
@@ -102,39 +120,102 @@ struct StreamDiagnosticsPanel: View {
                     tone: report.hdrTone,
                     padding: blockPadding
                 ))
+            ForEach(Array(notes.enumerated()), id: \.offset) { _, note in
+                Text(note)
+                    .font(.caption)
+                    .foregroundStyle(Tone.warning.headlineColor)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .modifier(StreamDiagnosticsBlock(
+                        floating: floating,
+                        tone: .warning,
+                        padding: blockPadding
+                    ))
+            }
         }
         .padding(outerPadding)
-        .frame(width: contentWidth + outerPadding * 2)
+        .frame(width: widths.content + outerPadding * 2)
         .fixedSize(horizontal: false, vertical: true)
     }
 
-    private var contentWidth: CGFloat {
-        let stageRow = Self.rowWidth(cards: stageColumns, width: Self.stageWidth)
-        guard level == .full else {
-            return stageRow
+    /// Why the times read higher than the stream's own.
+    private var notes: [LocalizedStringResource] {
+        guard showsOverPictureNote else {
+            return [report.windowedNote].compactMap(\.self)
         }
-        return max(stageRow, Self.rowWidth(cards: sectionColumns, width: Self.fullCardWidth))
+        let overPicture = inPictureChosen
+            ? report.notDrawnInNote
+            : report.overPictureNote
+        return [report.windowedNote, overPicture].compactMap(\.self)
     }
 
-    private static func rowWidth(cards: Int, width: CGFloat) -> CGFloat {
-        width * CGFloat(cards) + stageSpacing * CGFloat(cards - 1)
+    /// The widths the detailed panel lays its cards out at, worked out from the card sizes alone, so the panel
+    /// works them out once rather than for each card, and the overlay can choose how many columns fit without
+    /// laying the panel out at each.
+    struct Widths: Equatable {
+        /// How many stage cards lie side by side.
+        let stageColumns: Int
+        /// How many full statistics cards lie side by side.
+        let sectionColumns: Int
+        /// The width inside the panel's padding.
+        let content: CGFloat
+
+        /// The widths at a number of columns.
+        /// - Parameters:
+        ///   - columns: The most cards side by side.
+        ///   - level: The detail level, which shows the full statistics only at ``Level/full``.
+        ///   - sectionCount: How many sections the full statistics show.
+        init(columns: Int, level: StreamDiagnosticsAppearance.Level, sectionCount: Int) {
+            stageColumns = max(1, min(StreamDiagnosticsReport.stageCount, columns))
+            sectionColumns = max(1, min(sectionCount, columns))
+            let stageRow = Self.rowWidth(cards: stageColumns, width: StreamDiagnosticsPanel.stageWidth)
+            content = level == .full
+                ? max(
+                    stageRow,
+                    Self.rowWidth(cards: sectionColumns, width: StreamDiagnosticsPanel.fullCardWidth)
+                )
+                : stageRow
+        }
+
+        /// The width of each stage card.
+        var stageCard: CGFloat {
+            card(columns: stageColumns)
+        }
+
+        /// The width of each full statistics card.
+        var sectionCard: CGFloat {
+            card(columns: sectionColumns)
+        }
+
+        private func card(columns: Int) -> CGFloat {
+            let count = CGFloat(columns)
+            return (content - StreamDiagnosticsPanel.stageSpacing * (count - 1)) / count
+        }
+
+        private static func rowWidth(cards: Int, width: CGFloat) -> CGFloat {
+            width * CGFloat(cards) + StreamDiagnosticsPanel.stageSpacing * CGFloat(cards - 1)
+        }
     }
 
-    private var stageColumns: Int {
-        max(1, min(report.stages.count, columns))
+    /// The detailed panel's width at a number of columns, padding included.
+    /// - Parameters:
+    ///   - columns: The most cards side by side.
+    ///   - level: The detail level.
+    ///   - sectionCount: How many sections the full statistics show.
+    ///   - floating: Whether the blocks float apart, which leaves out the padding around them.
+    ///   - short: Whether the screen is short, which pads the panel less.
+    static func width(
+        columns: Int,
+        level: StreamDiagnosticsAppearance.Level,
+        sectionCount: Int,
+        floating: Bool,
+        short: Bool
+    ) -> CGFloat {
+        Widths(columns: columns, level: level, sectionCount: sectionCount).content
+            + padding(floating: floating, short: short) * 2
     }
 
-    private var stageCardWidth: CGFloat {
-        cardWidth(columns: stageColumns)
-    }
-
-    private var sectionColumns: Int {
-        max(1, min(report.fullSections.count, columns))
-    }
-
-    private func cardWidth(columns: Int) -> CGFloat {
-        let count = CGFloat(columns)
-        return (contentWidth - Self.stageSpacing * (count - 1)) / count
+    private var widths: Widths {
+        Widths(columns: columns, level: level, sectionCount: report.fullSectionCount)
     }
 
     private func columns(_ count: Int, width: CGFloat) -> [GridItem] {
@@ -151,12 +232,16 @@ struct StreamDiagnosticsPanel: View {
     }
 
     private var outerPadding: CGFloat {
-        if floating == nil {
-            return layout.isShort
-                ? Self.shortPadding
-                : Self.panelPadding
+        Self.padding(floating: floating != nil, short: layout.isShort)
+    }
+
+    private static func padding(floating: Bool, short: Bool) -> CGFloat {
+        if floating {
+            return 0
         }
-        return 0
+        return short
+            ? shortPadding
+            : panelPadding
     }
 
     private var blockPadding: CGFloat {
@@ -168,16 +253,32 @@ struct StreamDiagnosticsPanel: View {
             : 10
     }
 
+    /// The HDR state with the gamut beside it when both fit on one line, or under it, the state wrapping, when not.
     private var hdrLine: some View {
-        HStack(spacing: 12) {
-            Label(report.hdrLongLabel, systemImage: hdrSystemImage)
-                .foregroundStyle(report.hdrTone.color)
-                .lineLimit(1)
-            Spacer(minLength: 8)
-            Text(report.gamutDescription)
-                .foregroundStyle(.secondary)
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 12) {
+                hdrLabel
+                    .fixedSize()
+                Spacer(minLength: 8)
+                gamutLabel
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                hdrLabel
+                    .fixedSize(horizontal: false, vertical: true)
+                gamutLabel
+            }
         }
         .font(.caption)
+    }
+
+    private var hdrLabel: some View {
+        Label(report.hdrLongLabel, systemImage: hdrSystemImage)
+            .foregroundStyle(report.hdrTone.color)
+    }
+
+    private var gamutLabel: some View {
+        Text(report.gamutDescription)
+            .foregroundStyle(.secondary)
     }
 
     private var header: some View {
@@ -187,13 +288,17 @@ struct StreamDiagnosticsPanel: View {
                 HStack(alignment: .center, spacing: 8) {
                     title
                     Spacer(minLength: 8)
-                    controls
-                        .fixedSize()
+                    if showsControls {
+                        controls
+                            .fixedSize()
+                    }
                 }
                 VStack(alignment: .leading, spacing: 6) {
                     title
-                    controls
-                        .fixedSize()
+                    if showsControls {
+                        controls
+                            .fixedSize()
+                    }
                 }
             }
             HStack(spacing: 6) {
@@ -245,9 +350,9 @@ struct StreamDiagnosticsPanel: View {
         }
     }
 
-    private var fullSections: some View {
+    private func fullSections(_ widths: Widths) -> some View {
         LazyVGrid(
-            columns: columns(sectionColumns, width: cardWidth(columns: sectionColumns)),
+            columns: columns(widths.sectionColumns, width: widths.sectionCard),
             alignment: .leading,
             spacing: Self.stageSpacing
         ) {

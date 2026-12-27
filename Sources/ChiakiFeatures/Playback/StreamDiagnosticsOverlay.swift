@@ -36,12 +36,17 @@ struct StreamDiagnosticsOverlay: View {
     let appearance: StreamDiagnosticsAppearance
     /// Active video analysis mode, which shows its legend when not off.
     let analysisMode: StreamVideoAnalysisMode
+    /// Whether the player draws the panel into the picture; when it is asked to and does not, as while no frames
+    /// are drawn or the panel does not fit in the picture, the panel shows over the picture instead.
+    var drawnByPlayer = false
     /// Called when a detail level is picked.
     var selectLevel: (Level) -> Void = { _ in }
     /// Called when a glass style is picked.
     var selectGlass: (Glass) -> Void = { _ in }
     /// Called when a layout is picked.
     var selectLayout: (StreamDiagnosticsAppearance.Layout) -> Void = { _ in }
+    /// Called with where the panel shows, so the player can draw it into the picture.
+    var placeStatistics: (StreamStatisticsPlacement) -> Void = { _ in }
     #if DEBUG
         /// Where the preview starts the panel, as if dragged there, to check it stays on screen.
         var previewOffset = CGSize.zero
@@ -53,8 +58,20 @@ struct StreamDiagnosticsOverlay: View {
     @State private var room = CGSize.zero
     /// The panel's size, so it is never dragged, or grown by a new level, past the screen's edges.
     @State private var panelSize = CGSize.zero
+    /// Where the panel drawn into the picture shows, in window coordinates.
+    @State private var drawnFrame = CGRect.null
+    /// The panel drawn into the picture, rendered again only when what it shows changes.
+    @State private var drawnImage: CGImage?
+    /// The same panel with the note on what showing it over the picture costs, shown over the picture in place of
+    /// the drawn one while the player does not draw it; rendered only then.
+    @State private var notedImage: CGImage?
     @Environment(\.screenLayout) private var layout
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.displayScale) private var displayScale
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.locale) private var locale
+    @Environment(\.layoutDirection) private var layoutDirection
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
 
     var body: some View {
         ZStack {
@@ -63,22 +80,52 @@ struct StreamDiagnosticsOverlay: View {
                     width: settledOffset.width + dragOffset.width,
                     height: settledOffset.height + dragOffset.height
                 ))
-                fittedPanel
-                    .environment(\.colorScheme, .dark)
-                    .onGeometryChange(for: CGSize.self, of: \.size) {
-                        panelSize = $0
-                        // A panel grown by a new level stays where it shows, so the next drag starts from there
+                Group {
+                    if drawn {
+                        // Drawn into the picture it cannot scroll, so on a screen too short for it the panel shows
+                        // over the picture instead, where it can. Shown over the picture in place of a drawn one,
+                        // it leaves out its note where that would not fit rather than taking the scrolling panel.
+                        // Both choices go by heights measured apart from what shows, so the panel shown is one view
+                        // that a drag is not cut short by
+                        // Until the panel the player draws is rendered, or if it cannot be, it shows over the
+                        // picture as it is, which also gives the room it is rendered for
+                        if let drawnImage, height(of: drawnImage) <= room.height || room.height <= 0 {
+                            drawnPanel(drawnImage)
+                        } else {
+                            fittedPanel
+                        }
+                    } else {
+                        fittedPanel
+                    }
+                }
+                .environment(\.colorScheme, .dark)
+                .onGeometryChange(for: CGSize.self, of: \.size) {
+                    panelSize = $0
+                    // A panel grown by a new level stays where it shows, so the next drag starts from there. Not
+                    // during a drag, which the panel shown over the picture in place of a drawn one can grow and
+                    // shrink as it crosses the picture's edge: what shows is clamped anyway, and the drag's end
+                    // settles it
+                    if dragOffset == .zero {
                         settledOffset = clamped(settledOffset)
                     }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                    .onGeometryChange(for: CGSize.self, of: \.size) {
-                        room = $0
-                        settledOffset = clamped(settledOffset)
-                    }
-                    .padding(.horizontal, edgeMargin + layout.sideInset)
-                    .padding(.top, layout.topChromeInset + Self.topControlsRow)
-                    .padding(.bottom, edgeMargin)
-                    .offset(offset)
+                }
+                // The room is what the screen offers, never the panel's own size: a panel larger than the room,
+                // as a drawn one is until it is rendered again for less, must not make the room look larger
+                .frame(
+                    minWidth: 0,
+                    maxWidth: .infinity,
+                    minHeight: 0,
+                    maxHeight: .infinity,
+                    alignment: .topLeading
+                )
+                .onGeometryChange(for: CGSize.self, of: \.size) {
+                    room = $0
+                    settledOffset = clamped(settledOffset)
+                }
+                .padding(.horizontal, edgeMargin + layout.sideInset)
+                .padding(.top, layout.topChromeInset + Self.topControlsRow)
+                .padding(.bottom, edgeMargin)
+                .offset(offset)
             }
             if analysisMode != .off {
                 ViewThatFits(in: .vertical) {
@@ -98,6 +145,19 @@ struct StreamDiagnosticsOverlay: View {
                 .padding(.bottom, edgeMargin)
             }
         }
+        .onChange(of: placementInputs, initial: true) {
+            renderDrawnPanel()
+            place()
+        }
+        .onChange(of: drawnFrame) {
+            place()
+        }
+        .onChange(of: dragOffset == .zero) { _, ended in
+            // A drag cut short never ends, so the offset is settled here for any size the panel took meanwhile
+            if ended {
+                settledOffset = clamped(settledOffset)
+            }
+        }
         #if DEBUG
         .onAppear {
             if previewOffset != .zero {
@@ -105,6 +165,124 @@ struct StreamDiagnosticsOverlay: View {
             }
         }
         #endif
+    }
+
+    /// Whether the player draws the panel into the picture, since a view over the picture makes the system
+    /// composite every frame.
+    private var drawn: Bool {
+        appearance.inPicture
+    }
+
+    /// What the drawn panel shows and how, so it is rendered again only when one changes.
+    private struct PlacementInputs: Equatable {
+        let drawn: Bool
+        let drawnByPlayer: Bool
+        let level: Level
+        let layout: StreamDiagnosticsAppearance.Layout
+        let glass: Glass
+        let report: StreamDiagnosticsReport
+        let room: CGSize
+        let scale: CGFloat
+    }
+
+    private var placementInputs: PlacementInputs {
+        PlacementInputs(
+            drawn: drawn,
+            drawnByPlayer: drawnByPlayer,
+            level: shown.level,
+            layout: shown.layout,
+            glass: glass,
+            report: report,
+            room: room,
+            scale: displayScale
+        )
+    }
+
+    /// The panel the player draws, as the space its rendered image takes, so it can be dragged and the player
+    /// knows where to draw it; while the player does not draw it, the image shows over the picture in its place,
+    /// with the note on what that costs where the room fits it. The panel is laid out only for the images, not
+    /// again for the space they take, so each report lays it out once while it is drawn.
+    private func drawnPanel(_ drawnImage: CGImage) -> some View {
+        // One container for both, so the room it fits, the screen edges it stays inside and where it is dragged
+        // take the larger of the two, and a drag lasts while the player starts or stops drawing it
+        ZStack(alignment: .topLeading) {
+            Color.clear
+                .frame(width: width(of: drawnImage), height: height(of: drawnImage))
+                .onGeometryChange(
+                    for: CGRect.self,
+                    of: { $0.frame(in: .global) },
+                    action: { drawnFrame = $0 }
+                )
+                .onDisappear {
+                    drawnFrame = .null
+                }
+            if !drawnByPlayer {
+                let image = notedImage.flatMap { height(of: $0) <= room.height ? $0 : nil } ?? drawnImage
+                Image(decorative: image, scale: displayScale)
+            }
+        }
+        .contentShape(.rect)
+        .highPriorityGesture(dragGesture)
+        // Drawn into the picture, what shows is part of the video, which VoiceOver cannot read; the panel it
+        // reads is laid out only while VoiceOver runs
+        .accessibilityRepresentation {
+            if voiceOverEnabled {
+                columnFittedPanel(drawn: true)
+            }
+        }
+    }
+
+    private func width(of image: CGImage) -> CGFloat {
+        CGFloat(image.width) / max(displayScale, 1)
+    }
+
+    private func height(of image: CGImage) -> CGFloat {
+        CGFloat(image.height) / max(displayScale, 1)
+    }
+
+    /// Renders the panel the player draws, laid out for the room's width at its own height, and while the player
+    /// does not draw it, the panel with its note shown in its place.
+    private func renderDrawnPanel() {
+        guard drawn, shown.level.visible, room.width > 0 else {
+            drawnImage = nil
+            notedImage = nil
+            return
+        }
+        drawnImage = render(noted: false)
+        notedImage = drawnByPlayer
+            ? nil
+            : render(noted: true)
+    }
+
+    private func render(noted: Bool) -> CGImage? {
+        // A renderer starts from the default environment, so the panel gets what lays out the overlay
+        let renderer = ImageRenderer(content: columnFittedPanel(drawn: true, noted: noted)
+            .environment(\.colorScheme, .dark)
+            .environment(\.screenLayout, layout)
+            .environment(\.dynamicTypeSize, dynamicTypeSize)
+            .environment(\.locale, locale)
+            .environment(\.layoutDirection, layoutDirection))
+        renderer.proposedSize = ProposedViewSize(width: room.width, height: nil)
+        renderer.scale = displayScale
+        return renderer.cgImage
+    }
+
+    /// Tells the player where the panel shows.
+    private func place() {
+        guard shown.level.visible else {
+            placeStatistics(.hidden)
+            return
+        }
+        guard drawn else {
+            placeStatistics(.overPicture)
+            return
+        }
+        if let drawnImage, !drawnFrame.isNull, !drawnFrame.isEmpty {
+            placeStatistics(.inPicture(drawnImage, frame: drawnFrame))
+        } else {
+            // Too tall to draw in, the panel shows over the picture
+            placeStatistics(.overPicture)
+        }
     }
 
     private var fittedPanel: some View {
@@ -134,12 +312,44 @@ struct StreamDiagnosticsOverlay: View {
     }
 
     private var columnFittedPanel: some View {
-        ViewThatFits(in: .horizontal) {
-            panel(columns: Self.wideColumns)
-            panel(columns: Self.mediumColumns)
-            panel(columns: Self.twoColumns)
-            panel(columns: Self.narrowColumns)
+        columnFittedPanel(drawn: false)
+    }
+
+    /// The panel at the most columns that fit; `noted` shows the note on what showing it over the picture costs,
+    /// which a panel drawn into the picture leaves out.
+    @ViewBuilder private func columnFittedPanel(drawn: Bool, noted: Bool? = nil) -> some View {
+        let noted = noted ?? !drawn
+        if let columns = fittingColumns {
+            panel(columns: columns, drawn: drawn, noted: noted)
+        } else {
+            // Until the room is measured the panel is laid out at each width to find the one that fits
+            ViewThatFits(in: .horizontal) {
+                panel(columns: Self.wideColumns, drawn: drawn, noted: noted)
+                panel(columns: Self.mediumColumns, drawn: drawn, noted: noted)
+                panel(columns: Self.twoColumns, drawn: drawn, noted: noted)
+                panel(columns: Self.narrowColumns, drawn: drawn, noted: noted)
+            }
         }
+    }
+
+    /// The most columns the room fits, worked out from the panel's widths rather than by laying the panel out at
+    /// each, which every copy of it would do on every report, the copy rendered into the picture included; `nil`
+    /// until the room is measured.
+    private var fittingColumns: Int? {
+        guard room.width > 0 else {
+            return nil
+        }
+        let floating = shown.layout == .floating && shown.level != .compact
+        let candidates = [Self.wideColumns, Self.mediumColumns, Self.twoColumns]
+        return candidates.first { columns in
+            StreamDiagnosticsPanel.width(
+                columns: columns,
+                level: shown.level,
+                sectionCount: report.fullSectionCount,
+                floating: floating,
+                short: layout.isShort
+            ) <= room.width
+        } ?? Self.narrowColumns
     }
 
     /// The appearance drawn: the chosen one, with ``Level/full`` shown as ``Level/standard`` on a screen too
@@ -164,7 +374,14 @@ struct StreamDiagnosticsOverlay: View {
         return appearance.glass
     }
 
-    @ViewBuilder private func panel(columns: Int) -> some View {
+    /// The panel at a number of columns; drawn into the picture it has no controls, and its surfaces see through
+    /// to the picture by a fill rather than glass, which needs the system to composite what is behind it.
+    private func panel(columns: Int, drawn: Bool, noted: Bool) -> some View {
+        surfacedPanel(columns: columns, drawn: drawn, noted: noted)
+            .environment(\.statisticsDrawnIntoPicture, drawn)
+    }
+
+    @ViewBuilder private func surfacedPanel(columns: Int, drawn: Bool, noted: Bool) -> some View {
         let floating = shown.layout == .floating && shown.level != .compact
         let content = StreamDiagnosticsPanel(
             report: report,
@@ -178,7 +395,10 @@ struct StreamDiagnosticsOverlay: View {
                 selectGlass: selectGlass,
                 selectLayout: selectLayout
             ),
-            columns: columns
+            columns: columns,
+            showsControls: !drawn,
+            showsOverPictureNote: noted,
+            inPictureChosen: self.drawn
         )
         switch shown.level {
         case .off:
@@ -276,13 +496,21 @@ struct StreamVideoAnalysisLegend: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text(mode.title)
-                    .font(.headline)
-                Spacer()
-                Text(report.hdrLongLabel)
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(report.hdrTone.color)
+            // The HDR state beside the title when both fit on one line, or under it, wrapping, when not
+            ViewThatFits(in: .horizontal) {
+                HStack {
+                    Text(mode.title)
+                        .font(.headline)
+                    Spacer()
+                    hdrState
+                        .fixedSize()
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(mode.title)
+                        .font(.headline)
+                    hdrState
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
             if mode == .hdrHeatmap {
                 LinearGradient(
@@ -306,7 +534,7 @@ struct StreamVideoAnalysisLegend: View {
                 if report.lightReadings {
                     HStack(alignment: .top, spacing: 18) {
                         if report.markerVisible {
-                            legendStat(report.markerTitle, value: report.nits(report.light.markerNits))
+                            legendStat(report.markerTitle, value: report.markerReading)
                         }
                         legendStat(.playbackDiagnosticsLegendPeak, value: report.nits(report.light.peakNits))
                         if report.lightMeasured {
@@ -314,6 +542,15 @@ struct StreamVideoAnalysisLegend: View {
                                 .playbackDiagnosticsLegendMaxCll,
                                 value: report.nits(report.light.maxCLL)
                             )
+                            if report.light.maxOutput > 0 {
+                                legendStat(
+                                    .playbackDiagnosticsMaxOutput,
+                                    value: report.output(
+                                        report.light.maxOutput,
+                                        share: report.light.maxOutputShare
+                                    )
+                                )
+                            }
                             legendStat(
                                 .playbackDiagnosticsLegendAboveSdrWhite,
                                 value: .verbatim(report.aboveWhite),
@@ -337,7 +574,7 @@ struct StreamVideoAnalysisLegend: View {
             } else {
                 HStack(spacing: 18) {
                     legendSwatch(.cyan, label: .playbackDiagnosticsLegendAboveReferenceWhite)
-                    legendSwatch(.purple, label: .playbackDiagnosticsLegendNearPeak)
+                    legendSwatch(.purple, label: report.beyondScreenLegend)
                 }
             }
             Text(report.colourDescription)
@@ -347,6 +584,12 @@ struct StreamVideoAnalysisLegend: View {
         .padding(14)
         .frame(maxWidth: Self.maximumWidth)
         .glassPanel(.medium)
+    }
+
+    private var hdrState: some View {
+        Text(report.hdrLongLabel)
+            .font(.caption.weight(.medium))
+            .foregroundStyle(report.hdrTone.color)
     }
 
     private func legendStat(
@@ -382,6 +625,12 @@ struct StreamVideoAnalysisLegend: View {
     }
 }
 
+extension EnvironmentValues {
+    /// Whether the statistics are drawn into the picture, where their surfaces show the picture through a fill
+    /// instead of glass.
+    @Entry var statisticsDrawnIntoPicture = false
+}
+
 /// Draws content on the diagnostics surface for a glass style, tinting it by health tone when that style is
 /// chosen.
 struct StreamDiagnosticsSurface<S: Shape>: ViewModifier {
@@ -392,8 +641,43 @@ struct StreamDiagnosticsSurface<S: Shape>: ViewModifier {
     /// Shape of the surface.
     let shape: S
 
+    @Environment(\.statisticsDrawnIntoPicture) private var drawnIntoPicture
+
     /// Applies the glass effect or solid background for the glass style.
-    func body(content: Content) -> some View {
+    @ViewBuilder func body(content: Content) -> some View {
+        if drawnIntoPicture {
+            content
+                .background {
+                    ZStack {
+                        shape.fill(Color(white: 0.1).opacity(drawnOpacity))
+                        if glass == .healthTint {
+                            shape.fill(tint)
+                        }
+                    }
+                }
+                .overlay(shape.stroke(.white.opacity(0.12), lineWidth: 0.5))
+        } else {
+            glassSurface(content)
+        }
+    }
+
+    /// How much the fill standing in for the glass in the picture covers it: as much of the picture shows
+    /// through as the glass style lets show, less than through glass, which blurs what it shows, and none
+    /// through a solid one.
+    private var drawnOpacity: Double {
+        switch glass {
+        case .regular, .healthTint:
+            0.62
+        case .clearDimmed:
+            0.5
+        case .clear:
+            0.38
+        case .solid:
+            1
+        }
+    }
+
+    @ViewBuilder private func glassSurface(_ content: Content) -> some View {
         switch glass {
         case .regular:
             content

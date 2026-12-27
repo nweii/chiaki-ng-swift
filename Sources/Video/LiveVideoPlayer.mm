@@ -26,6 +26,7 @@
 #include "chiaki_bridge/play.hpp"
 #include "chiaki_bridge/stream.hpp"
 
+#import "AnnexBSample.h"
 #import "ControllerHapticsRenderer.h"
 #import "FrameInterpolationClient.h"
 #import "LiveEncodedVideo.h"
@@ -86,7 +87,8 @@ struct CNHapticPath {
                        text:(nullable NSString *)text
                     session:(NSUInteger)session;
 - (libchiaking::media::VideoResult)submitEncoded:(const chiaki_bridge::EncodedFrame &)frame;
-- (void)presentSurface:(CVPixelBufferRef)surface;
+- (void)presentSurface:(CVPixelBufferRef)surface
+                    of:(const std::weak_ptr<chiaki_bridge::Stream> &)stream;
 - (void)sendHapticPCM:(const uint8_t *)pcm intensity:(uint8_t)intensity;
 - (void)sendHapticFrames:(const uint8_t *)pcm size:(size_t)size intensity:(uint8_t)intensity;
 - (void)sendControllerSpeakerPCM:(std::span<const int16_t>)pcm;
@@ -107,6 +109,14 @@ struct CNHapticPath {
 - (instancetype)initWithEntry:(const libchiaking::play::DatacenterOffer::Entry &)entry
                        lowest:(BOOL)lowest;
 @end
+
+/// When a decoded frame reached the player, attached to it and copied to the frames generated
+/// toward it.
+static CFStringRef const CNArrivedAttachment = CFSTR("CNArrivedTime");
+/// Marks a decoded picture repeating the one before it. Not passed to frames generated from it, and
+/// read from each frame shown, since the interpolator can show a frame through a later one's
+/// handler.
+static CFStringRef const CNRepeatedAttachment = CFSTR("CNRepeatedPicture");
 
 @implementation CNDatacenterOffer
 - (instancetype)initWithEntry:(const libchiaking::play::DatacenterOffer::Entry &)entry
@@ -389,6 +399,12 @@ static constexpr NSUInteger CNPictureChecksNeeded = 3;
   // Each decoded picture's brightness at a grid of points, to tell when a 60 fps stream carries a
   // 30 fps game: every second picture then repeats the one before, whatever it encodes to
   os_unfair_lock _pictureLock;
+  // The HDR metadata last read from the stream's SEI messages, attached to decoded frames that lack
+  // it, and what was found, as CNSurfaceStatistics.streamHDRMetadata reports it
+  os_unfair_lock _hdrLock;
+  NSUInteger _streamHDRMetadata;
+  // The types of the SEI messages the stream carried, as bits, to tell what it sends
+  uint64_t _seiTypes[4];
   uint8_t _picture[CNPicturePoints];
   BOOL _hasPicture;
   BOOL _previousRepeated;
@@ -399,6 +415,17 @@ static constexpr NSUInteger CNPictureChecksNeeded = 3;
   CNLiveEncodedVideo *_encodedDecoder;
   // How many frames are shown for each decoded one while frames are generated: 2, or 4
   NSInteger _frameGenerationRate;
+  NSInteger _rememberedStepDown;
+  NSInteger _frameGenerationFallbackRate;
+  // The step down last remembered or reported, so each further one is reported once
+  NSInteger _reportedStepDown;
+  // Whether a generated frame was shown since frameGenerationStarted was set
+  std::shared_ptr<std::atomic<bool>> _generationShown;
+  // When the decoded frame whose motion was last marked as first shown reached the player
+  std::shared_ptr<std::atomic<double>> _lastMotion;
+  void (^_frameGenerationStarted)(void);
+  // Guards the two above, which frames read off the main thread
+  os_unfair_lock _startedLock;
   CNVideoSurface *_surface;
   std::unique_ptr<CNStreamRelay> _relay;
   video::Exclusive<chiaki_bridge::Stream> _stream;
@@ -622,6 +649,7 @@ static constexpr NSUInteger CNPictureChecksNeeded = 3;
   if (!frame.header.empty()) {
     _encodedDecoder.hevc = frame.hevc;
   }
+  [self readHDRMetadata:frame of:decoded];
   os_log_t pipeline = [CNLiveVideoPlayer videoLog];
   const uint16_t index = frame.index;
   const NSUInteger rebuildsBefore = _encodedDecoder.rebuilds;
@@ -641,7 +669,7 @@ static constexpr NSUInteger CNPictureChecksNeeded = 3;
                                                                              status:status
                                                                             surface:surface]);
               if (loss) {
-                [self presentSurface:surface];
+                [self presentSurface:surface of:decoded];
               }
               os_signpost_interval_end(pipeline, signpost, "Present", "status %d presented %d",
                                        static_cast<int>(status), loss ? 1 : 0);
@@ -669,6 +697,70 @@ static constexpr NSUInteger CNPictureChecksNeeded = 3;
                                                                 : VideoVerdict::submit_failed,
           detail};
 }
+/// Reads the HDR metadata SEI messages before the frame's picture, and in its header, and hands
+/// them on to the surface, which keeps them for the stream, while the frame's stream is current.
+- (void)readHDRMetadata:(const chiaki_bridge::EncodedFrame &)frame
+                     of:(const std::weak_ptr<chiaki_bridge::Stream> &)stream {
+  // The stream's thread drains no pool of its own, and the reader's data is autoreleased
+  @autoreleasepool {
+    if (!frame.hevc) {
+      return;
+    }
+    NSData *mastering = nil;
+    NSData *light = nil;
+    uint64_t seen[4] = {};
+    if (!frame.header.empty()) {
+      CNReadAnnexBHDRMetadata(reinterpret_cast<const uint8_t *>(frame.header.data()),
+                              frame.header.size(), YES, &mastering, &light, seen);
+    }
+    CNReadAnnexBHDRMetadata(reinterpret_cast<const uint8_t *>(frame.bytes.data()),
+                            frame.bytes.size(), YES, &mastering, &light, seen);
+    if (!mastering && !light && !(seen[0] | seen[1] | seen[2] | seen[3])) {
+      return;
+    }
+    [self handOnMastering:mastering light:light seen:seen decoder:NO of:stream];
+  }
+}
+/// Reads the HDR metadata the decoder attached to a decoded frame, and hands it on as the SEI
+/// messages' is, so both come to the surface one way.
+- (void)readDecodedHDRMetadata:(CVPixelBufferRef)surface
+                            of:(const std::weak_ptr<chiaki_bridge::Stream> &)stream {
+  NSData *mastering = CFBridgingRelease(
+      CVBufferCopyAttachment(surface, kCVImageBufferMasteringDisplayColorVolumeKey, nullptr));
+  NSData *light = CFBridgingRelease(
+      CVBufferCopyAttachment(surface, kCVImageBufferContentLightLevelInfoKey, nullptr));
+  if (!mastering && !light) {
+    return;
+  }
+  [self handOnMastering:mastering light:light seen:nullptr decoder:YES of:stream];
+}
+/// Hands HDR metadata on to the surface, which keeps it for the stream, and notes where what it
+/// kept came from, while the frame's stream is current. Under the lock the reset clears it under, a
+/// stopped stream is no longer current, and a new one is current only after the reset.
+- (void)handOnMastering:(nullable NSData *)mastering
+                  light:(nullable NSData *)light
+                   seen:(const uint64_t *_Nullable)seen
+                decoder:(BOOL)decoder
+                     of:(const std::weak_ptr<chiaki_bridge::Stream> &)stream {
+  os_unfair_lock_lock(&_hdrLock);
+  const std::shared_ptr<chiaki_bridge::Stream> current = [self currentStream];
+  if (!current || current != stream.lock()) {
+    os_unfair_lock_unlock(&_hdrLock);
+    return;
+  }
+  if (seen) {
+    for (size_t word = 0; word < 4; word++) {
+      _seiTypes[word] |= seen[word];
+    }
+  }
+  if (mastering || light) {
+    const NSUInteger kept = [_surface noteStreamMastering:mastering light:light];
+    if (kept) {
+      _streamHDRMetadata |= decoder ? 4 : kept;
+    }
+  }
+  os_unfair_lock_unlock(&_hdrLock);
+}
 - (void)setVideoUpscaler:(CNVideoUpscaler)videoUpscaler {
   _videoUpscaler = videoUpscaler;
   _surface.videoUpscaler = videoUpscaler;
@@ -689,38 +781,83 @@ static constexpr NSUInteger CNPictureChecksNeeded = 3;
   return _targetOutputHeight;
 }
 - (void)setSourceFrameRate:(NSInteger)frameRate {
+  const NSInteger previous = self.sourceFrameRate;
   _sourceFrameRate = frameRate == 30 ? 30 : 60;
   [_frameInterpolation setSourceFrameRate:_sourceFrameRate];
+  [self updateFallbackAvailable];
   [self applyFrameGeneration];
+  void (^changed)(NSInteger) = self.sourceFrameRateChanged;
+  if (changed && self.sourceFrameRate != previous) {
+    changed(self.sourceFrameRate);
+  }
 }
 - (void)setFrameGenerationRate:(NSInteger)rate {
   _frameGenerationRate = rate;
   [self applyFrameGeneration];
 }
-- (void)retryChosenRate {
-  [_frameInterpolation clearTooSlowForThree];
+- (void)setRememberedStepDown:(NSInteger)stepDown {
+  _rememberedStepDown = stepDown;
+  [self restoreStepDown];
+}
+/// Starts frame generation from the remembered step down, then applies it.
+- (void)restoreStepDown {
+  _frameInterpolation.stepDown = _rememberedStepDown;
+  _reportedStepDown = _rememberedStepDown;
   [self applyFrameGeneration];
+}
+/// Tells the app when frame generation stepped down further than before, so it can remember it.
+- (void)reportStepDown {
+  const NSInteger stepDown = _frameInterpolation.stepDown;
+  if (stepDown <= _reportedStepDown) {
+    return;
+  }
+  _reportedStepDown = stepDown;
+  void (^stepped)(NSInteger) = self.frameGenerationSteppedDown;
+  if (stepped) {
+    stepped(stepDown);
+  }
 }
 - (NSInteger)frameGenerationRate {
   return _frameGenerationRate;
 }
+- (void)setFrameGenerationFallbackRate:(NSInteger)rate {
+  _frameGenerationFallbackRate = rate;
+  [self updateFallbackAvailable];
+  [self applyFrameGeneration];
+}
+- (NSInteger)frameGenerationFallbackRate {
+  return _frameGenerationFallbackRate;
+}
+/// Tells the interpolator whether stepping down has a slower rate to go to for the stream's rate.
+- (void)updateFallbackAvailable {
+  _frameInterpolation.fallbackAvailable = [self factorForRate:_frameGenerationFallbackRate] >= 2;
+}
+/// How many frames are shown for each decoded one at a rate: 2 to 4, halving a rate configured for
+/// a faster stream than the one that came, such as 240 for a stream that turned out 30 fps; 0 when
+/// the rate is no such multiple.
+- (NSInteger)factorForRate:(NSInteger)rate {
+  const NSInteger source = self.sourceFrameRate;
+  if (rate <= 0 || rate % source != 0) {
+    return 0;
+  }
+  NSInteger factor = rate / source;
+  while (factor > 4 && factor % 2 == 0) {
+    factor /= 2;
+  }
+  return factor >= 2 && factor <= 4 ? factor : 0;
+}
 - (NSInteger)sourceFrameRate {
   return _sourceFrameRate == 30 ? 30 : 60;
 }
-/// How many frames are shown for each decoded one at the generated rate: 2 to 4, or 0 when the
-/// rate is no such multiple of the stream's, as when a guest stream's rate turns out other than
-/// expected.
+/// How many frames are shown for each decoded one: 2 to 4 at the generated rate, or at the slower
+/// rate the screen shows evenly once frame generation stepped down; 0 when the rate is no such
+/// multiple of the stream's, as when a guest stream's rate turns out other than expected, or when
+/// it stepped down with no slower rate to go to.
 - (NSInteger)frameGenerationFactor {
-  const NSInteger source = self.sourceFrameRate;
-  if (_frameGenerationRate <= 0 || _frameGenerationRate % source != 0) {
-    return 0;
-  }
-  const NSInteger factor = _frameGenerationRate / source;
-  if (factor == 4 && _frameInterpolation.tooSlowForThree) {
-    // Half the rate, which a screen showing four times the stream's rate shows evenly too
-    return 2;
-  }
-  return factor >= 2 && factor <= 4 ? factor : 0;
+  const NSInteger stepDown = _frameInterpolation.stepDown;
+  const NSInteger rate =
+      stepDown >= 2 ? 0 : (stepDown == 1 ? _frameGenerationFallbackRate : _frameGenerationRate);
+  return [self factorForRate:rate];
 }
 - (void)setFrameGenerationEnabled:(BOOL)enabled {
   _frameGenerationEnabled = enabled;
@@ -728,7 +865,7 @@ static constexpr NSUInteger CNPictureChecksNeeded = 3;
 }
 - (void)setPresentationMode:(CNPresentationMode)mode {
   _presentationMode = mode;
-  [self applyPresentationMode];
+  [self applyFrameGeneration];
 }
 - (CNPresentationMode)presentationMode {
   return _presentationMode;
@@ -742,7 +879,8 @@ static constexpr NSUInteger CNPictureChecksNeeded = 3;
 /// decoded frames alone on doubled refresh ticks land unevenly.
 - (BOOL)generating {
   return _frameGenerationEnabled && self.frameGenerationFactor >= 2 &&
-         _frameInterpolation.supported && !_frameInterpolation.declining;
+         _frameInterpolation.supported && !_frameInterpolation.declining &&
+         _frameInterpolation.stepDown < 2;
 }
 /// Shows frames at the generated rate, on paced refresh ticks, while frames are generated, and at
 /// the stream's own rate in the chosen presentation mode otherwise.
@@ -751,11 +889,19 @@ static constexpr NSUInteger CNPictureChecksNeeded = 3;
   if (factor >= 2) {
     [_frameInterpolation setFramesBetween:factor - 1];
   }
+  // Stepped down past every rate, the interpolator rests as well
   [_frameInterpolation setEnabled:_frameGenerationEnabled && factor >= 2];
   const BOOL generating = self.generating;
   // The frames generated before a decoded one, the decoded one, and one more
   [_surface setWaitingFrames:generating ? factor + 1 : 2];
-  _surface.presentationFrameRate = self.sourceFrameRate * (generating ? factor : 1);
+  const NSInteger rate = self.sourceFrameRate * (generating ? factor : 1);
+  // Paced at a slower rate than the fastest the screen shows evenly, as when stepped down or in
+  // Smoother at the stream's rate, refresh ticks stay at the fastest, each frame shown for several:
+  // frames then wait for a refresh only as long as at that rate
+  const BOOL paced = generating || _presentationMode == CNPresentationModePaced;
+  const BOOL slower = paced && _frameGenerationRate > rate && _frameGenerationRate % rate == 0;
+  _surface.ticksPerFrame = slower ? _frameGenerationRate / rate : 1;
+  _surface.presentationFrameRate = rate;
   [self applyPresentationMode];
 }
 - (BOOL)frameGenerationEnabled {
@@ -772,6 +918,15 @@ static constexpr NSUInteger CNPictureChecksNeeded = 3;
 }
 - (void)setLightMarkerAtWindowPoint:(CGPoint)point {
   [_surface setLightMarkerAtWindowPoint:point];
+}
+- (BOOL)setStatisticsImage:(CGImageRef)image windowFrame:(CGRect)frame {
+  return [_surface setStatisticsImage:image windowFrame:frame];
+}
+- (void)setStatisticsOverPicture:(BOOL)over {
+  _surface.statisticsOverPicture = over;
+}
+- (BOOL)statisticsOverPicture {
+  return _surface.statisticsOverPicture;
 }
 - (CGPoint)lightMarker {
   return _surface.lightMarker;
@@ -938,6 +1093,9 @@ static constexpr NSUInteger CNPictureChecksNeeded = 3;
   _streamLock = OS_UNFAIR_LOCK_INIT;
   _hapticPathLock = OS_UNFAIR_LOCK_INIT;
   _pictureLock = OS_UNFAIR_LOCK_INIT;
+  _hdrLock = OS_UNFAIR_LOCK_INIT;
+  _startedLock = OS_UNFAIR_LOCK_INIT;
+  _lastMotion = std::make_shared<std::atomic<double>>(0);
   _hapticPath = std::make_shared<const CNHapticPath>();
   _hapticAudioQueue =
       dispatch_queue_create("io.streetpea.chiaki.haptic-audio", DISPATCH_QUEUE_SERIAL);
@@ -961,6 +1119,7 @@ static constexpr NSUInteger CNPictureChecksNeeded = 3;
   _frameInterpolation.decliningChanged = ^{
     dispatch_async(dispatch_get_main_queue(), ^{
       [weakSelf applyFrameGeneration];
+      [weakSelf reportStepDown];
     });
   };
   return self;
@@ -1032,7 +1191,13 @@ static constexpr NSUInteger CNPictureChecksNeeded = 3;
   return _surface.firstFramePresentedHandler;
 }
 - (CNSurfaceStatistics)surfaceStatistics {
-  return [_surface statistics];
+  CNSurfaceStatistics statistics = [_surface statistics];
+  os_unfair_lock_lock(&_hdrLock);
+  statistics.streamHDRMetadata = _streamHDRMetadata;
+  static_assert(sizeof statistics.seiTypes == sizeof _seiTypes);
+  memcpy(statistics.seiTypes, _seiTypes, sizeof _seiTypes);
+  os_unfair_lock_unlock(&_hdrLock);
+  return statistics;
 }
 - (chiaki_bridge::StreamStatistics)streamStatistics {
   const auto stream = [self currentStream];
@@ -1874,8 +2039,13 @@ static constexpr NSUInteger CNPictureChecksNeeded = 3;
 /// Starts a stream's checks afresh: the chosen generated rate is tried again, and the pictures are
 /// checked for a 30 fps game from the start.
 - (void)resetForNewStream {
-  [_frameInterpolation clearTooSlowForThree];
-  [self applyFrameGeneration];
+  [self restoreStepDown];
+  // Under the lock frames hand their metadata on under, so none from the last stream lands after
+  os_unfair_lock_lock(&_hdrLock);
+  [_surface resetForNewStream];
+  _streamHDRMetadata = 0;
+  memset(_seiTypes, 0, sizeof _seiTypes);
+  os_unfair_lock_unlock(&_hdrLock);
   os_unfair_lock_lock(&_pictureLock);
   _hasPicture = NO;
   _previousRepeated = NO;
@@ -1888,17 +2058,12 @@ static constexpr NSUInteger CNPictureChecksNeeded = 3;
 /// Compares a decoded picture with the one before it, and reports once a stream when every second
 /// picture of a 60 fps stream kept repeating the one before for several checks in a row. A picture
 /// repeats when the two differ by less than a step in 256 on average; only a repeat that follows a
-/// picture that moved counts, so a still scene, where every picture repeats, does not.
-- (void)notePicture:(CVPixelBufferRef)surface {
-  if (_sourceFrameRate != 60 || CVPixelBufferGetPlaneCount(surface) < 1) {
-    return;
-  }
-  os_unfair_lock_lock(&_pictureLock);
-  const BOOL done = _halfRateReported;
-  os_unfair_lock_unlock(&_pictureLock);
-  if (done ||
+/// picture that moved counts, so a still scene, where every picture repeats, does not. Returns
+/// whether this picture is such a repeat, showing nothing new.
+- (BOOL)notePicture:(CVPixelBufferRef)surface {
+  if (CVPixelBufferGetPlaneCount(surface) < 1 ||
       CVPixelBufferLockBaseAddress(surface, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
-    return;
+    return NO;
   }
   const OSType format = CVPixelBufferGetPixelFormatType(surface);
   const BOOL wide = format == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
@@ -1923,6 +2088,7 @@ static constexpr NSUInteger CNPictureChecksNeeded = 3;
   }
   CVPixelBufferUnlockBaseAddress(surface, kCVPixelBufferLock_ReadOnly);
   BOOL report = NO;
+  BOOL repeatsMoved = NO;
   os_unfair_lock_lock(&_pictureLock);
   if (_hasPicture) {
     unsigned difference = 0;
@@ -1930,9 +2096,12 @@ static constexpr NSUInteger CNPictureChecksNeeded = 3;
       difference += static_cast<unsigned>(std::abs(picture[index] - _picture[index]));
     }
     const BOOL repeated = difference < CNPicturePoints;
-    _alternateRepeats += repeated && !_previousRepeated ? 1 : 0;
+    repeatsMoved = repeated && !_previousRepeated;
     _previousRepeated = repeated;
-    if (++_checkedPictures == CNPictureCheckLength) {
+    // A 30 fps game is looked for in 60 fps streams only, until it is found
+    const BOOL checking = _sourceFrameRate == 60 && !_halfRateReported;
+    _alternateRepeats += checking && repeatsMoved ? 1 : 0;
+    if (checking && ++_checkedPictures == CNPictureCheckLength) {
       // Every second picture of a 30 fps game repeats: allow for a few that do not
       const BOOL halfRate = _alternateRepeats * 5 >= CNPictureCheckLength * 2;
       _halfRateChecks = halfRate ? _halfRateChecks + 1 : 0;
@@ -1955,13 +2124,77 @@ static constexpr NSUInteger CNPictureChecksNeeded = 3;
       }
     }];
   }
+  return repeatsMoved;
 }
-- (void)presentSurface:(CVPixelBufferRef)surface {
-  [self notePicture:surface];
+- (void)setFrameGenerationStarted:(void (^)(void))started {
+  void (^copied)(void) = [started copy];
+  auto shown = std::make_shared<std::atomic<bool>>(false);
+  os_unfair_lock_lock(&_startedLock);
+  _frameGenerationStarted = copied;
+  _generationShown = shown;
+  os_unfair_lock_unlock(&_startedLock);
+}
+- (void (^)(void))frameGenerationStarted {
+  os_unfair_lock_lock(&_startedLock);
+  void (^started)(void) = _frameGenerationStarted;
+  os_unfair_lock_unlock(&_startedLock);
+  return started;
+}
+- (void)presentSurface:(CVPixelBufferRef)surface
+                    of:(const std::weak_ptr<chiaki_bridge::Stream> &)stream {
+  [self readDecodedHDRMetadata:surface of:stream];
+  const BOOL repeated = [self notePicture:surface];
   CNVideoSurface *videoSurface = _surface;
+  os_unfair_lock_lock(&_startedLock);
+  std::shared_ptr<std::atomic<bool>> shown = _generationShown;
+  void (^started)(void) = _frameGenerationStarted;
+  os_unfair_lock_unlock(&_startedLock);
+  // The frame carries when it arrived, and frames generated toward it copy it, so whichever
+  // handler shows them, the first shown with a new arrival time is the first to show its motion
+  // A repeated picture shows no new motion, so it carries no arrival time, and neither do the
+  // frames generated toward it
+  if (repeated) {
+    CVBufferRemoveAttachment(surface, CNArrivedAttachment);
+    CVBufferSetAttachment(surface, CNRepeatedAttachment, kCFBooleanTrue,
+                          kCVAttachmentMode_ShouldNotPropagate);
+  } else {
+    CVBufferRemoveAttachment(surface, CNRepeatedAttachment);
+    const double arrived = CACurrentMediaTime();
+    CFNumberRef arrival = CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &arrived);
+    CVBufferSetAttachment(surface, CNArrivedAttachment, arrival, kCVAttachmentMode_ShouldPropagate);
+    CFRelease(arrival);
+  }
+  std::shared_ptr<std::atomic<double>> lastMotion = _lastMotion;
   [_frameInterpolation offer:surface
                      handler:^(CVPixelBufferRef output, BOOL generated) {
-                       [videoSurface offer:output generated:generated];
+                       double motion = 0;
+                       CFTypeRef value = CVBufferCopyAttachment(output, CNArrivedAttachment, NULL);
+                       if (value) {
+                         if (CFGetTypeID(value) == CFNumberGetTypeID()) {
+                           CFNumberGetValue((CFNumberRef)value, kCFNumberDoubleType, &motion);
+                         }
+                         CFRelease(value);
+                       }
+                       double last = lastMotion->load();
+                       while (motion > last && !lastMotion->compare_exchange_weak(last, motion)) {
+                       }
+                       const BOOL first = motion > last;
+                       BOOL repeated = NO;
+                       if (!generated) {
+                         CFTypeRef mark =
+                             CVBufferCopyAttachment(output, CNRepeatedAttachment, NULL);
+                         repeated = mark == kCFBooleanTrue;
+                         if (mark) {
+                           CFRelease(mark);
+                         }
+                       }
+                       [videoSurface offer:output
+                                 generated:generated
+                                    motion:first ? motion : 0
+                                  repeated:repeated];
+                       if (generated && started && shown && !shown->exchange(true)) {
+                         dispatch_async(dispatch_get_main_queue(), started);
+                       }
                      }];
 }
 - (NSUInteger)currentKakusanSession {

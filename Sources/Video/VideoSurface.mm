@@ -22,7 +22,9 @@
 #include <mutex>
 #include <optional>
 #include <utility>
+#include <vector>
 
+#import "AnnexBSample.h"
 #import "LightLevelWindow.hpp"
 #import "Owned.hpp"
 #import "PendingFrames.hpp"
@@ -54,6 +56,9 @@ struct ColourConfig {
 
 constexpr std::uint32_t lightLevelInterval = 6;
 constexpr double lightSampleBudget = 262144;
+/// The peak an HDR stream with no metadata is taken to reach before its brightness is measured, in
+/// nits.
+constexpr double assumedContentPeak = 1000;
 constexpr std::size_t lightBufferCount = 3;
 
 using MetalTexture = Owned<CVMetalTextureRef>;
@@ -202,6 +207,46 @@ using TextureCache = Owned<CVMetalTextureCacheRef>;
   CADisplayLink *_refreshRateHint;
 #endif
   std::atomic<NSInteger> _presentationFrameRate;
+  std::atomic<NSInteger> _ticksPerFrame;
+  // When the last frame taken while paced is to reach the screen, guarded by _lock
+  CFTimeInterval _lastFrameTarget;
+  // Frames drawn so far, numbering each, on the render queue
+  std::uint64_t _renderedFrames;
+  // Guarded by _motionLock: the motion a drawable the system dropped was the first to show and
+  // that drawable's number, for the next one drawn after it to reach the screen, and the number of
+  // the latest drawn to reach it. Presented handlers need not run in the order frames were drawn
+  std::mutex _motionLock;
+  struct ReportedFrame {
+    std::uint64_t number;
+    /// 0 not reported yet, 1 dropped, 2 shown
+    int state;
+    double presented;
+    /// Marks of dropped drawables before it, waiting for it to be reported
+    video::MotionMarks waiting;
+    /// Whether a dropped drawable before it held a new picture, which it is then the first to show
+    bool change;
+  };
+  std::array<ReportedFrame, 64> _reportedFrames;
+  id<MTLComputePipelineState> _statisticsPipeline;
+  /// The statistics drawn into the picture and where, from 0 to 1 with the origin at the top left;
+  /// under _lock, and the image only on the main thread.
+  id<MTLTexture> _statisticsTexture;
+  CGRect _statisticsRect;
+  video::Owned<CGImageRef> _statisticsImage;
+  std::atomic<bool> _statisticsOverPicture;
+  /// Where the statistics show, in window coordinates with the origin at the top left; main thread.
+  CGRect _statisticsWindowFrame;
+  /// When a frame was last drawn, in CACurrentMediaTime seconds.
+  std::atomic<double> _lastDrawn;
+  id _fullScreenEntered;
+  id _fullScreenExited;
+  /// Observers for changes of the screen's parameters, which include its EDR headroom, and of the
+  /// window's screen.
+  id _screenParametersChanged;
+  id _windowScreenChanged;
+  /// Set on the main thread whenever the view is laid out, which a change to or from full screen
+  /// does.
+  std::atomic<bool> _windowed;
   std::atomic<NSInteger> _presentationMode;
   // Guarded by _lock: a display link is attached to the layer, so nextDrawable must not be called.
   BOOL _linkAttached;
@@ -243,6 +288,22 @@ using TextureCache = Owned<CVMetalTextureCacheRef>;
   BOOL _layerHDR;
   CNToneMapSource _toneMapSource;
   double _contentPeakNits;
+  /// The brightest an HDR stream measured since it started, in nits, under _lock; 0 before the
+  /// first measurement. Tone mapping follows it when the stream sends no HDR metadata.
+  double _measuredPeakNits;
+  /// The brightest tone peak of each of the last half-second spans, under _lock: a level counts
+  /// toward the measured peak once it held in every one, about two seconds whatever the frame
+  /// rate, so damage carried from frame to frame until a loss recovers does not set it.
+  std::array<double, 4> _recentTonePeaks;
+  std::size_t _recentTonePeakCount;
+  double _tonePeakSpanStart;
+  double _tonePeakSpanTop;
+  /// Whether the frames are HDR, so their measured light counts toward the peak; under _lock.
+  BOOL _measuresPeak;
+  /// The HDR metadata the stream last stated, by its SEI messages or the decoder's attachments,
+  /// which holds until it states something else or a new stream starts; under _lock.
+  NSData *_streamMastering;
+  NSData *_streamLight;
   double _screenHeadroom;
   BOOL _usedFSRCNN;
   BOOL _fsrcnnAllowed;
@@ -272,6 +333,13 @@ using TextureCache = Owned<CVMetalTextureCacheRef>;
   video::LightLevelWindow _light;
   std::array<id<MTLBuffer>, video::lightBufferCount> _lightBuffers;
   std::array<bool, video::lightBufferCount> _lightBufferBusy;
+  /// Which stream each light buffer measured, under _lock: counted up for a new stream and when the
+  /// frames turn HDR or SDR, so a measurement still on the GPU then does not count toward the next.
+  std::array<std::uint64_t, video::lightBufferCount> _lightGeneration;
+  std::uint64_t _streamGeneration;
+  /// The headroom tone mapping filled for each light buffer's frame, under _lock, so what reached
+  /// the screen is told as a share of what it could show then.
+  std::array<double, video::lightBufferCount> _lightHeadroom;
   std::size_t _lightBufferIndex;
 #if TARGET_OS_OSX
   NSTrackingArea *_markerTracking;
@@ -305,30 +373,70 @@ using TextureCache = Owned<CVMetalTextureCacheRef>;
   _colourWidth = width;
   _colourHeight = height;
   _colourKnown = YES;
-  [self applyToneMappingFor:surface pq:_colourPQ];
 }
 
-- (void)applyToneMappingFor:(CVPixelBufferRef)surface pq:(BOOL)pq {
+- (void)applyToneMappingFor:(BOOL)pq {
   if (!pq) {
     if (_toneMapSource != CNToneMapSourceNone) {
       [self noteToneMapSource:CNToneMapSourceNone peak:0];
     }
     return;
   }
-  NSData *mastering = CFBridgingRelease(
-      CVBufferCopyAttachment(surface, kCVImageBufferMasteringDisplayColorVolumeKey, nullptr));
-  NSData *light = CFBridgingRelease(
-      CVBufferCopyAttachment(surface, kCVImageBufferContentLightLevelInfoKey, nullptr));
-  CNToneMapSource source =
-      mastering.length > 0 || light.length > 0 ? CNToneMapSourceStream : CNToneMapSourceDefault;
-  [self noteToneMapSource:source peak:[self contentPeakFromMastering:mastering light:light]];
+  double stated = 0;
+  double measured = 0;
+  {
+    // What the stream stated, by its SEI messages or the decoder's attachments, which the player
+    // hands on for the stream's own frames
+    const std::lock_guard lock(_lock);
+    stated = [self contentPeakFromMastering:_streamMastering light:_streamLight];
+    measured = _measuredPeakNits;
+  }
+  if (stated > 0) {
+    [self noteToneMapSource:CNToneMapSourceStream peak:stated];
+    return;
+  }
+  // Without metadata the picture is as bright as the game and the console's HDR settings make it.
+  // A common peak is assumed, raised to the brightest measured once something brighter shows; it
+  // only rises while the stream lasts, so the picture does not pump
+  if (measured > video::assumedContentPeak) {
+    [self noteToneMapSource:CNToneMapSourceMeasured peak:measured];
+  } else {
+    [self noteToneMapSource:CNToneMapSourceDefault peak:video::assumedContentPeak];
+  }
 }
 
+- (NSUInteger)noteStreamMastering:(nullable NSData *)mastering light:(nullable NSData *)light {
+  const std::lock_guard lock(_lock);
+  return [self keepStreamMastering:mastering light:light];
+}
+
+/// Keeps HDR metadata the stream stated, by its SEI messages or the decoder's attachments, when
+/// it is what HDR can carry; under _lock. Nothing else takes back what was stated.
+- (NSUInteger)keepStreamMastering:(nullable NSData *)mastering light:(nullable NSData *)light {
+  NSUInteger kept = 0;
+  if (CNHDRMasteringPlausible(mastering)) {
+    _streamMastering = mastering;
+    kept |= 1;
+  }
+  if (CNHDRLightPlausible(light)) {
+    _streamLight = light;
+    kept |= 2;
+  }
+  return kept;
+}
+
+/// Reads the headroom tone mapping fills: all of what the screen shows now, as values above it are
+/// clamped, or on a reference display what it reproduces without clamping or tone mapping of its
+/// own, which can be less.
 - (void)refreshScreenHeadroom {
   dispatch_async(dispatch_get_main_queue(), ^{
 #if TARGET_OS_OSX
     NSScreen *screen = self.window.screen ?: NSScreen.mainScreen;
+    const double reference = screen.maximumReferenceExtendedDynamicRangeColorComponentValue;
     double headroom = screen ? screen.maximumExtendedDynamicRangeColorComponentValue : 1;
+    if (reference > 0) {
+      headroom = std::min(headroom, reference);
+    }
 #else
     double headroom = self.window.screen ? self.window.screen.currentEDRHeadroom : 1;
 #endif
@@ -354,7 +462,7 @@ using TextureCache = Owned<CVMetalTextureCacheRef>;
       return peak / 10000.0;
     }
   }
-  return 1000;
+  return 0;
 }
 
 - (void)noteToneMapSource:(CNToneMapSource)source peak:(double)peak {
@@ -387,6 +495,10 @@ using TextureCache = Owned<CVMetalTextureCacheRef>;
   _clampPipeline =
       [device newComputePipelineStateWithFunction:[library newFunctionWithName:@"clamp_highlights"]
                                             error:&error];
+  // Without it the statistics only show over the picture
+  _statisticsPipeline =
+      [device newComputePipelineStateWithFunction:[library newFunctionWithName:@"blend_statistics"]
+                                            error:nil];
   if ([device supportsFamily:MTLGPUFamilyApple7] || [device supportsFamily:MTLGPUFamilyMac2]) {
     _lightPipeline =
         [device newComputePipelineStateWithFunction:[library newFunctionWithName:@"light_levels"]
@@ -418,6 +530,9 @@ using TextureCache = Owned<CVMetalTextureCacheRef>;
   _metal.displaySyncEnabled = YES;
 #endif
   _presentationMode.store(CNPresentationModeSynced, std::memory_order_relaxed);
+  // A change of mode matches the drawables to it, and the mode it starts in is matched here, before
+  // anything asks for a drawable
+  [self matchDrawablesToMode];
   const auto space = video::Owned<CGColorSpaceRef>::adopting(
       CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearSRGB));
   _metal.colorspace = space.get();
@@ -426,6 +541,7 @@ using TextureCache = Owned<CVMetalTextureCacheRef>;
   self.layer = _metal;
 #endif
   _presentationFrameRate.store(60, std::memory_order_relaxed);
+  _ticksPerFrame.store(1, std::memory_order_relaxed);
   [self updateRefreshRateHint];
   return self;
 }
@@ -463,8 +579,15 @@ using TextureCache = Owned<CVMetalTextureCacheRef>;
 #endif
 }
 
+/// The display link's rate: the presentation rate times the ticks each frame is shown for.
+- (NSInteger)tickRate {
+  return std::clamp<NSInteger>(_presentationFrameRate.load(std::memory_order_relaxed) *
+                                   _ticksPerFrame.load(std::memory_order_relaxed),
+                               30, 240);
+}
+
 - (CNDisplayLinkThread *)startDisplayLink {
-  const NSInteger rate = _presentationFrameRate.load(std::memory_order_relaxed);
+  const NSInteger rate = [self tickRate];
   CAMetalDisplayLink *link = [[CAMetalDisplayLink alloc] initWithMetalLayer:_metal];
   link.delegate = self;
   link.preferredFrameLatency = 1;
@@ -484,6 +607,7 @@ using TextureCache = Owned<CVMetalTextureCacheRef>;
       return;
     }
     _presentationMode.store(mode, std::memory_order_relaxed);
+    _pending.set_paced(mode == CNPresentationModePaced);
   }
 #if TARGET_OS_OSX
   _metal.displaySyncEnabled = mode != CNPresentationModeImmediate;
@@ -492,8 +616,37 @@ using TextureCache = Owned<CVMetalTextureCacheRef>;
   // The render queue is where nextDrawable is called, so attaching or removing the display link
   // there never overlaps a drawable request.
   dispatch_async(_renderQueue, ^{
+    // Before attaching the display link and after removing it, so the count never changes under it
+    [self matchDrawablesToMode];
     [self attachDisplayLinkIfPaced];
+    [self matchDrawablesToMode];
   });
+}
+
+/// Frames drawn on arrival on the Mac get a spare drawable. A drawable shown with V-Sync stays on
+/// the screen until the next one replaces it at a refresh, and without V-Sync the system holds one
+/// until its next refresh whenever it composites the window. With two, one on the screen and one
+/// waiting for the refresh, a frame arriving meanwhile waits for a refresh to free one. On a 60 Hz
+/// screen with V-Sync that wait added about 10 ms to every frame at 15 Mbit/s, and at 250 Mbit/s
+/// up to half the frames were replaced while they waited. With a spare the wait went at 15 Mbit/s,
+/// and at 250 Mbit/s frames still waited about as long but none were replaced. At 120 Hz a drawable
+/// comes back soon enough for the spare to change nothing. Paced to the display link one drawable
+/// is asked for per refresh, so two do. Only on the render queue, where drawables are asked for, or
+/// before any are.
+- (void)matchDrawablesToMode {
+  NSUInteger drawables = 2;
+#if TARGET_OS_OSX
+  {
+    const std::lock_guard lock(_lock);
+    if (_presentationMode.load(std::memory_order_relaxed) != CNPresentationModePaced &&
+        _displayLink == nil) {
+      drawables = 3;
+    }
+  }
+#endif
+  if (_metal.maximumDrawableCount != drawables) {
+    _metal.maximumDrawableCount = drawables;
+  }
 }
 
 /// Starts or stops the display link to match the presentation mode. Runs on the render queue.
@@ -526,18 +679,33 @@ using TextureCache = Owned<CVMetalTextureCacheRef>;
 }
 
 - (void)setPresentationFrameRate:(NSInteger)frameRate {
-  // Streams are 30 or 60, and generated frames reach 90 or 120
-  const NSInteger bounded = std::clamp<NSInteger>(frameRate, 30, 120);
+  // Streams are 30 or 60, and generated frames reach up to 240
+  const NSInteger bounded = std::clamp<NSInteger>(frameRate, 30, 240);
   _presentationFrameRate.store(bounded, std::memory_order_relaxed);
+  [self updateTickRate];
+  [self updateRefreshRateHint];
+}
+
+- (NSInteger)ticksPerFrame {
+  return _ticksPerFrame.load(std::memory_order_relaxed);
+}
+
+- (void)setTicksPerFrame:(NSInteger)ticks {
+  _ticksPerFrame.store(std::clamp<NSInteger>(ticks, 1, 8), std::memory_order_relaxed);
+  [self updateTickRate];
+}
+
+/// Sets the running display link to the tick rate.
+- (void)updateTickRate {
+  const NSInteger rate = [self tickRate];
   CNDisplayLinkThread *displayLink = nil;
   {
     const std::lock_guard lock(_lock);
     displayLink = _displayLink;
   }
   [displayLink performWithLink:^(CAMetalDisplayLink *link) {
-    link.preferredFrameRateRange = CAFrameRateRangeMake(bounded, bounded, bounded);
+    link.preferredFrameRateRange = CAFrameRateRangeMake(rate, rate, rate);
   }];
-  [self updateRefreshRateHint];
 }
 
 - (void)setWaitingFrames:(NSInteger)count {
@@ -585,6 +753,17 @@ using TextureCache = Owned<CVMetalTextureCacheRef>;
 - (CGPoint)lightMarker {
   const std::lock_guard lock(_lock);
   return _marker;
+}
+
+- (void)resetForNewStream {
+  const std::lock_guard lock(_lock);
+  _streamGeneration++;
+  _measuredPeakNits = 0;
+  _recentTonePeakCount = 0;
+  _tonePeakSpanStart = 0;
+  _tonePeakSpanTop = 0;
+  _streamMastering = nil;
+  _streamLight = nil;
 }
 
 - (void)setMeasuresLight:(BOOL)measures {
@@ -651,10 +830,208 @@ using TextureCache = Owned<CVMetalTextureCacheRef>;
   return CGRectMake(centre.x - radius, centre.y - radius, radius * 2, radius * 2);
 }
 
+- (BOOL)setStatisticsImage:(CGImageRef)image windowFrame:(CGRect)frame {
+  id<MTLTexture> texture = nil;
+  if (image && !CGRectIsEmpty(frame)) {
+    {
+      const std::lock_guard lock(_lock);
+      texture = _statisticsTexture;
+    }
+    if (!texture || image != _statisticsImage.get()) {
+      texture = [self statisticsTextureFrom:image];
+      _statisticsImage =
+          texture ? video::Owned<CGImageRef>::retaining(image) : video::Owned<CGImageRef>{};
+    }
+  } else {
+    _statisticsImage = video::Owned<CGImageRef>{};
+  }
+  _statisticsWindowFrame = texture ? frame : CGRectNull;
+  {
+    const std::lock_guard lock(_lock);
+    _statisticsTexture = texture;
+  }
+  const BOOL fits = [self placeStatisticsDeciding:YES];
+  // Only frames drawn show them, so none drawn for a moment, as with the video off or stalled,
+  // leaves them to show over the picture
+  const double sinceDrawn = CACurrentMediaTime() - _lastDrawn.load(std::memory_order_relaxed);
+  return texture && fits && sinceDrawn < 0.5;
+}
+
+/// Where the statistics show in the picture, from 0 to 1 with the origin at the top left, worked
+/// out again whenever the view is laid out, since the same window frame lands elsewhere in a
+/// picture that was resized or moved. Only drawn wholly inside the picture: past its edge, over
+/// bars beside it, they would show away from where they are dragged, so they show over the picture.
+/// A layout that finds they no longer fit keeps the last place until the next image decides, since
+/// only then does the overlay learn it; returns whether they fit.
+- (BOOL)placeStatisticsDeciding:(BOOL)deciding {
+  CGRect rect = CGRectNull;
+  const CGRect frame = _statisticsWindowFrame;
+  const CGSize size = self.bounds.size;
+  if (!CGRectIsNull(frame) && self.window && size.width > 0 && size.height > 0) {
+#if TARGET_OS_OSX
+    // AppKit's window coordinates start at the bottom left
+    CGRect flipped = frame;
+    flipped.origin.y = NSHeight(self.window.contentView.bounds) - CGRectGetMaxY(frame);
+    const CGRect local = [self convertRect:flipped fromView:nil];
+    const CGFloat top = self.isFlipped ? local.origin.y : size.height - CGRectGetMaxY(local);
+#else
+    const CGRect local = [self convertRect:frame fromView:nil];
+    const CGFloat top = local.origin.y;
+#endif
+    const CGFloat width = local.size.width / size.width;
+    const CGFloat height = local.size.height / size.height;
+    const CGRect placed = CGRectMake(local.origin.x / size.width, top / size.height, width, height);
+    // Half a point of slack, so a panel laid out against the picture's edge still fits
+    const CGRect picture =
+        CGRectInset(CGRectMake(0, 0, 1, 1), -0.5 / size.width, -0.5 / size.height);
+    if (CGRectContainsRect(picture, placed)) {
+      rect = placed;
+    }
+  }
+  const std::lock_guard lock(_lock);
+  if (!_statisticsTexture) {
+    _statisticsRect = CGRectNull;
+  } else if (deciding || !CGRectIsNull(rect)) {
+    _statisticsRect = rect;
+  }
+  return !CGRectIsNull(rect) && _statisticsTexture;
+}
+
+/// The image as a texture the blend reads in linear light: drawn into 8-bit sRGB with its alpha
+/// premultiplied, which an sRGB texture format turns linear when sampled.
+- (nullable id<MTLTexture>)statisticsTextureFrom:(CGImageRef)image {
+  const std::size_t width = CGImageGetWidth(image);
+  const std::size_t height = CGImageGetHeight(image);
+  if (!_statisticsPipeline || width == 0 || height == 0 || width > 8192 || height > 8192) {
+    return nil;
+  }
+  MTLTextureDescriptor *descriptor =
+      [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB
+                                                         width:width
+                                                        height:height
+                                                     mipmapped:NO];
+  descriptor.usage = MTLTextureUsageShaderRead;
+  id<MTLTexture> texture = [_device newTextureWithDescriptor:descriptor];
+  const auto space =
+      video::Owned<CGColorSpaceRef>::adopting(CGColorSpaceCreateWithName(kCGColorSpaceSRGB));
+  const std::size_t row = width * 4;
+  std::vector<std::uint8_t> pixels(row * height);
+  const auto context = video::Owned<CGContextRef>::adopting(
+      CGBitmapContextCreate(pixels.data(), width, height, 8, row, space.get(),
+                            kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little));
+  if (!texture || !context) {
+    return nil;
+  }
+  CGContextDrawImage(context.get(), CGRectMake(0, 0, width, height), image);
+  [texture replaceRegion:MTLRegionMake2D(0, 0, width, height)
+             mipmapLevel:0
+               withBytes:pixels.data()
+             bytesPerRow:row];
+  return texture;
+}
+
+- (void)setStatisticsOverPicture:(BOOL)over {
+  _statisticsOverPicture.store(over, std::memory_order_relaxed);
+}
+
+- (BOOL)statisticsOverPicture {
+  return _statisticsOverPicture.load(std::memory_order_relaxed);
+}
+
+/// Draws the statistics over the finished picture, on the GPU after everything else.
+- (void)encodeStatisticsInto:(id<MTLTexture>)output command:(id<MTLCommandBuffer>)command {
+  id<MTLTexture> texture;
+  CGRect rect;
+  {
+    const std::lock_guard lock(_lock);
+    texture = _statisticsTexture;
+    rect = _statisticsRect;
+  }
+  if (!texture || CGRectIsNull(rect)) {
+    return;
+  }
+  const double width = output.width;
+  const double height = output.height;
+  const double left = std::clamp(rect.origin.x * width, 0.0, width);
+  const double top = std::clamp(rect.origin.y * height, 0.0, height);
+  const double right = std::clamp(CGRectGetMaxX(rect) * width, 0.0, width);
+  const double bottom = std::clamp(CGRectGetMaxY(rect) * height, 0.0, height);
+  if (right - left < 1 || bottom - top < 1) {
+    return;
+  }
+  struct {
+    float origin[2];
+    float size[2];
+    std::uint32_t first[2];
+  } place = {
+      {static_cast<float>(rect.origin.x * width), static_cast<float>(rect.origin.y * height)},
+      {static_cast<float>(rect.size.width * width), static_cast<float>(rect.size.height * height)},
+      {static_cast<std::uint32_t>(left), static_cast<std::uint32_t>(top)}};
+  id<MTLComputeCommandEncoder> blend = [command computeCommandEncoder];
+  [blend setComputePipelineState:_statisticsPipeline];
+  [blend setTexture:texture atIndex:0];
+  [blend setTexture:output atIndex:1];
+  [blend setBytes:&place length:sizeof place atIndex:0];
+  [blend dispatchThreads:MTLSizeMake(static_cast<NSUInteger>(right - std::floor(left)),
+                                     static_cast<NSUInteger>(bottom - std::floor(top)), 1)
+      threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+  [blend endEncoding];
+}
+
 #if TARGET_OS_OSX
 - (void)viewDidMoveToWindow {
   [super viewDidMoveToWindow];
   self.window.acceptsMouseMovedEvents = YES;
+  [self noteWindowed];
+  // The last layout of a change to or from full screen can come before the window's style says so
+  NSNotificationCenter *centre = NSNotificationCenter.defaultCenter;
+  if (_fullScreenEntered) {
+    [centre removeObserver:_fullScreenEntered];
+    [centre removeObserver:_fullScreenExited];
+    _fullScreenEntered = nil;
+    _fullScreenExited = nil;
+  }
+  if (_screenParametersChanged) {
+    [centre removeObserver:_screenParametersChanged];
+    [centre removeObserver:_windowScreenChanged];
+    _screenParametersChanged = nil;
+    _windowScreenChanged = nil;
+  }
+  if (!self.window) {
+    return;
+  }
+  __weak CNVideoSurface *weakSelf = self;
+  // The headroom changes with brightness, other HDR content and the screen the window is on
+  void (^headroom)(NSNotification *) = ^(NSNotification *) {
+    [weakSelf refreshScreenHeadroom];
+  };
+  _screenParametersChanged =
+      [centre addObserverForName:NSApplicationDidChangeScreenParametersNotification
+                          object:nil
+                           queue:NSOperationQueue.mainQueue
+                      usingBlock:headroom];
+  _windowScreenChanged = [centre addObserverForName:NSWindowDidChangeScreenNotification
+                                             object:self.window
+                                              queue:NSOperationQueue.mainQueue
+                                         usingBlock:headroom];
+  [self refreshScreenHeadroom];
+  void (^note)(NSNotification *) = ^(NSNotification *) {
+    [weakSelf noteWindowed];
+  };
+  _fullScreenEntered = [centre addObserverForName:NSWindowDidEnterFullScreenNotification
+                                           object:self.window
+                                            queue:NSOperationQueue.mainQueue
+                                       usingBlock:note];
+  _fullScreenExited = [centre addObserverForName:NSWindowDidExitFullScreenNotification
+                                          object:self.window
+                                           queue:NSOperationQueue.mainQueue
+                                      usingBlock:note];
+}
+
+- (void)noteWindowed {
+  NSWindow *window = self.window;
+  _windowed.store(window && (window.styleMask & NSWindowStyleMaskFullScreen) == 0,
+                  std::memory_order_relaxed);
 }
 
 - (void)updateTrackingAreas {
@@ -752,6 +1129,8 @@ using TextureCache = Owned<CVMetalTextureCacheRef>;
       return std::nullopt;
     }
     _lightBufferBusy[slot] = true;
+    _lightGeneration[slot] = _streamGeneration;
+    _lightHeadroom[slot] = config.headroom;
     _lightBufferIndex++;
   }
   if (!_lightBuffers[slot]) {
@@ -836,6 +1215,7 @@ using TextureCache = Owned<CVMetalTextureCacheRef>;
 #if TARGET_OS_OSX
 - (void)layout {
   [super layout];
+  [self noteWindowed];
   CGFloat scale = self.window.backingScaleFactor ?: 1;
 #else
 - (void)layoutSubviews {
@@ -849,9 +1229,21 @@ using TextureCache = Owned<CVMetalTextureCacheRef>;
     _metal.drawableSize = CGSizeMake(std::max<CGFloat>(1, self.bounds.size.width * scale),
                                      std::max<CGFloat>(1, self.bounds.size.height * scale));
   }
+  [self placeStatisticsDeciding:NO];
 }
 
 - (void)offer:(CVPixelBufferRef)surface generated:(BOOL)generated {
+  [self offer:surface generated:generated motion:0];
+}
+
+- (void)offer:(CVPixelBufferRef)surface generated:(BOOL)generated motion:(CFTimeInterval)motion {
+  [self offer:surface generated:generated motion:motion repeated:NO];
+}
+
+- (void)offer:(CVPixelBufferRef)surface
+    generated:(BOOL)generated
+       motion:(CFTimeInterval)motion
+     repeated:(BOOL)repeated {
   video::PixelBuffer retained = video::PixelBuffer::retaining(surface);
   video::PendingFrames::Offer outcome = video::PendingFrames::Offer::queued;
   {
@@ -859,7 +1251,8 @@ using TextureCache = Owned<CVMetalTextureCacheRef>;
     if (_closed) {
       return;
     }
-    outcome = _pending.offer(std::move(retained), generated, CACurrentMediaTime());
+    outcome =
+        _pending.offer(std::move(retained), generated, CACurrentMediaTime(), motion, repeated);
   }
   switch (outcome) {
     case video::PendingFrames::Offer::queued:
@@ -914,6 +1307,17 @@ using TextureCache = Owned<CVMetalTextureCacheRef>;
   BOOL render = NO;
   {
     const std::lock_guard lock(_lock);
+    // A frame is due once the one before has been shown for a frame's time, judged by when each
+    // tick reaches the screen rather than by counting ticks, which the system can deliver slower
+    // than asked for. Half a tick is allowed for. A frame that comes late is shown at the first
+    // tick it is there for, and the next is due a frame's time after it
+    const double interval = 1.0 / static_cast<double>(std::max<NSInteger>(
+                                      _presentationFrameRate.load(std::memory_order_relaxed), 1));
+    const double ticks =
+        static_cast<double>(std::max<NSInteger>(_ticksPerFrame.load(std::memory_order_relaxed), 1));
+    if (update.targetPresentationTimestamp - _lastFrameTarget < interval * (1.0 - 0.5 / ticks)) {
+      return;
+    }
     idle = !_closed && _pending.empty() && _didPresent;
     if (!_closed && !_pending.empty()) {
       missed = _rendering;
@@ -921,6 +1325,7 @@ using TextureCache = Owned<CVMetalTextureCacheRef>;
     }
     if (render) {
       _rendering = YES;
+      _lastFrameTarget = update.targetPresentationTimestamp;
     }
   }
   if (idle) {
@@ -948,6 +1353,83 @@ using TextureCache = Owned<CVMetalTextureCacheRef>;
   [self renderOnArrival];
 }
 
+/// Passes the motion a frame that was never shown was the first to show on to the next frame
+/// offered.
+/// Dropped by the system, the motion a drawable was the first to show is first shown by the next
+/// frame drawn after it that reaches the screen. Reports can come in any order, so the marks walk
+/// forward past drawables already reported dropped, wait at one not reported yet, and give a
+/// sample straight away at one already reported shown.
+- (void)passDroppedMotion:(video::FrameStages &)stages {
+  const std::uint64_t frame = stages.rendered;
+  if (frame == 0) {
+    return;
+  }
+  std::array<double, video::MotionMarks::capacity> late{};
+  std::size_t lateCount = 0;
+  std::uint64_t madeNew = 0;
+  {
+    const std::lock_guard lock(_motionLock);
+    const auto entry = [&](std::uint64_t number) -> ReportedFrame & {
+      ReportedFrame &found = _reportedFrames[number % _reportedFrames.size()];
+      if (found.number != number) {
+        found = ReportedFrame{number, 0, 0, {}, false};
+      }
+      return found;
+    };
+    ReportedFrame &reported = entry(frame);
+    if (stages.presented > 0) {
+      reported.state = 2;
+      reported.presented = stages.presented;
+      stages.motion.add(reported.waiting);
+      stages.repeated = stages.repeated && !reported.change;
+      reported.waiting = {};
+      reported.change = false;
+    } else {
+      reported.state = 1;
+      video::MotionMarks marks = stages.motion;
+      marks.add(reported.waiting);
+      // A new picture it held is first shown by the next frame shown, as its motion is
+      const bool change = !stages.repeated || reported.change;
+      reported.waiting = {};
+      reported.change = false;
+      for (std::uint64_t next = frame + 1; (!marks.empty() || change) && next <= frame + 63;
+           ++next) {
+        ReportedFrame &after = entry(next);
+        if (after.state == 1) {
+          continue;
+        }
+        if (after.state == 2) {
+          // Already noted, as frames can be reported out of order
+          for (const double mark : marks) {
+            late[lateCount++] = after.presented - mark;
+          }
+          // Its stages may be noted already or only later; the timing takes the mark either way
+          madeNew = change ? next : 0;
+        } else {
+          after.waiting.add(marks);
+          after.change = after.change || change;
+        }
+        break;
+      }
+    }
+  }
+  if (lateCount > 0 || madeNew > 0) {
+    const std::lock_guard lock(_lock);
+    for (std::size_t index = 0; index < lateCount; ++index) {
+      _presentTiming.note_motion(late[index]);
+    }
+    _presentTiming.mark_new(madeNew);
+  }
+}
+
+- (void)carryUnshown:(const video::FrameStages &)stages {
+  if (stages.motion.empty() && stages.repeated) {
+    return;
+  }
+  const std::lock_guard lock(_lock);
+  _pending.carry(stages.motion, stages.repeated);
+}
+
 - (void)countRejected {
   _rejected.fetch_add(1, std::memory_order_relaxed);
 }
@@ -961,12 +1443,15 @@ using TextureCache = Owned<CVMetalTextureCacheRef>;
     BOOL closed = NO;
     {
       const std::lock_guard lock(_lock);
-      taken = _pending.take();
+      taken = _pending.take(started);
       closed = _closed;
     }
     if (!taken || closed) {
       [self finishRender];
       return;
+    }
+    if (taken->skipped > 0) {
+      _replacedFrames.fetch_add(taken->skipped, std::memory_order_relaxed);
     }
     if (!drawable) {
       _noDrawable.fetch_add(1, std::memory_order_relaxed);
@@ -975,6 +1460,9 @@ using TextureCache = Owned<CVMetalTextureCacheRef>;
     os_signpost_interval_begin(_signposts, signpost, "Encode");
     auto stages = std::make_shared<video::FrameStages>();
     stages->offered = taken->offered;
+    stages->motion = taken->motion;
+    stages->generated = taken->generated;
+    stages->repeated = taken->repeated;
     stages->ticked = ticked;
     stages->target = target;
     stages->started = started;
@@ -1011,6 +1499,7 @@ using TextureCache = Owned<CVMetalTextureCacheRef>;
   }
   if (!valid) {
     [self countRejected];
+    [self carryUnshown:*stages];
     [self finishRender];
     return;
   }
@@ -1019,10 +1508,13 @@ using TextureCache = Owned<CVMetalTextureCacheRef>;
   if (yt.iosurface != CVPixelBufferGetIOSurface(surface) ||
       uvt.iosurface != CVPixelBufferGetIOSurface(surface)) {
     [self countRejected];
+    [self carryUnshown:*stages];
     [self finishRender];
     return;
   }
   [self readColourOf:surface pixel:pixel];
+  // Every frame, as metadata can come with a later frame and the measured peak rises
+  [self applyToneMappingFor:_colourPQ];
   BOOL bt2020 = _colourBT2020;
   BOOL pq = _colourPQ;
   if (_layerHDR != pq) {
@@ -1030,6 +1522,12 @@ using TextureCache = Owned<CVMetalTextureCacheRef>;
     {
       const std::lock_guard lock(_lock);
       _light.reset(CFAbsoluteTimeGetCurrent());
+      _measuredPeakNits = 0;
+      _recentTonePeakCount = 0;
+      _tonePeakSpanStart = 0;
+      _tonePeakSpanTop = 0;
+      _measuresPeak = pq;
+      _streamGeneration++;
     }
     CAMetalLayer *metal = _metal;
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -1048,7 +1546,7 @@ using TextureCache = Owned<CVMetalTextureCacheRef>;
     diagnosticMode = _videoDiagnosticMode;
     adjustment = _pictureAdjustment;
     frame = _frameCounter++;
-    headroom = _screenHeadroom * 0.95;
+    headroom = _screenHeadroom;
     contentPeak = _contentPeakNits / adjustment.hdrReferenceWhite;
     if (_markerShown || _markerFollowsPointer) {
       marker = _marker;
@@ -1057,7 +1555,8 @@ using TextureCache = Owned<CVMetalTextureCacheRef>;
     }
     measuresLight = _measuresLight;
   }
-  if (pq && frame % 30 == 0) {
+  // Besides the notifications, as not every change of brightness posts one
+  if (pq && frame % 10 == 0) {
     [self refreshScreenHeadroom];
   }
   BOOL toneMap = pq;
@@ -1134,8 +1633,27 @@ using TextureCache = Owned<CVMetalTextureCacheRef>;
     [encoder endEncoding];
   }
   std::optional<std::size_t> lightSlot;
-  if (measuresLight && frame % video::lightLevelInterval == 0) {
-    lightSlot = [self encodeLightLevelsFromLuma:yt chroma:uvt config:config command:command];
+  id<MTLCommandBuffer> lightCommand = nil;
+  // Its own references to the picture, taken now, before either command buffer can finish and let
+  // go of the frame's
+  video::PixelBuffer lightSurface;
+  video::MetalTexture lightLuma;
+  video::MetalTexture lightChroma;
+  // HDR streams are always measured, for the peak tone mapping follows without metadata. In a
+  // command buffer of its own, committed after the frame's, so the frame never waits for it to
+  // reach the screen
+  if ((measuresLight || pq) && frame % video::lightLevelInterval == 0) {
+    lightCommand = [_queue commandBuffer];
+    if (lightCommand) {
+      lightSlot = [self encodeLightLevelsFromLuma:yt chroma:uvt config:config command:lightCommand];
+    }
+    if (lightSlot) {
+      lightSurface = owned;
+      lightLuma = y;
+      lightChroma = uv;
+    } else {
+      lightCommand = nil;
+    }
   }
 #if CN_METALFX
   if (useSpatial && !useFSRCNN) {
@@ -1145,7 +1663,7 @@ using TextureCache = Owned<CVMetalTextureCacheRef>;
     _spatialScaler.outputTexture = finalOutput;
     [_spatialScaler encodeToCommandBuffer:command];
     if (toneMap) {
-      float limit = static_cast<float>(headroom / 0.95);
+      float limit = static_cast<float>(headroom);
       id<MTLComputeCommandEncoder> clamp = [command computeCommandEncoder];
       [clamp setComputePipelineState:_clampPipeline];
       [clamp setTexture:finalOutput atIndex:0];
@@ -1156,14 +1674,20 @@ using TextureCache = Owned<CVMetalTextureCacheRef>;
     }
   }
 #endif
+  [self encodeStatisticsInto:finalOutput command:command];
+  _lastDrawn.store(CACurrentMediaTime(), std::memory_order_relaxed);
 #if TARGET_OS_SIMULATOR
   [command addScheduledHandler:^(id<MTLCommandBuffer> scheduled) {
     [self notePresented];
   }];
 #else
+  // Numbered once it is sure to reach a presented handler, so a frame rejected before this leaves
+  // no gap between a dropped drawable and the next one shown
+  stages->rendered = ++_renderedFrames;
   [drawable addPresentedHandler:^(id<MTLDrawable> presented) {
     [self notePresented];
     stages->presented = presented.presentedTime;
+    [self passDroppedMotion:*stages];
     if (parts->fetch_add(1) == 1) {
       [self noteStages:*stages];
     }
@@ -1184,7 +1708,7 @@ using TextureCache = Owned<CVMetalTextureCacheRef>;
     if (parts->fetch_add(1) == 1) {
       [self noteStages:*stages];
     }
-    [self completed:finished fsrcnn:useFSRCNN lightSlot:lightSlot];
+    [self completed:finished fsrcnn:useFSRCNN];
     heldSurface = video::PixelBuffer{};
     heldLuma = video::MetalTexture{};
     heldChroma = video::MetalTexture{};
@@ -1192,18 +1716,26 @@ using TextureCache = Owned<CVMetalTextureCacheRef>;
   }];
   stages->committed = CACurrentMediaTime();
   [command commit];
+  if (lightCommand) {
+    __block video::PixelBuffer measuredSurface = std::move(lightSurface);
+    __block video::MetalTexture measuredLuma = std::move(lightLuma);
+    __block video::MetalTexture measuredChroma = std::move(lightChroma);
+    const std::size_t slot = *lightSlot;
+    [lightCommand addCompletedHandler:^(id<MTLCommandBuffer> finished) {
+      [self measured:finished lightSlot:slot];
+      measuredSurface = video::PixelBuffer{};
+      measuredLuma = video::MetalTexture{};
+      measuredChroma = video::MetalTexture{};
+    }];
+    [lightCommand commit];
+  }
 }
 
-- (void)completed:(id<MTLCommandBuffer>)finished
-           fsrcnn:(BOOL)useFSRCNN
-        lightSlot:(std::optional<std::size_t>)lightSlot {
+- (void)completed:(id<MTLCommandBuffer>)finished fsrcnn:(BOOL)useFSRCNN {
   if (finished.status == MTLCommandBufferStatusCompleted) {
     _completed.fetch_add(1, std::memory_order_relaxed);
   }
   const std::lock_guard lock(_lock);
-  if (lightSlot) {
-    _lightBufferBusy[*lightSlot] = false;
-  }
   if (finished.status != MTLCommandBufferStatusCompleted) {
     _gpuError = finished.error.code;
     return;
@@ -1212,13 +1744,44 @@ using TextureCache = Owned<CVMetalTextureCacheRef>;
     double elapsed = (finished.GPUEndTime - finished.GPUStartTime) * 1000;
     _gpuMilliseconds = _gpuMilliseconds == 0 ? elapsed : _gpuMilliseconds * 0.9 + elapsed * 0.1;
   }
-  if (lightSlot) {
-    _light.note(*static_cast<const video::LightSample *>(_lightBuffers[*lightSlot].contents));
-  }
   if (useFSRCNN && finished.GPUEndTime > finished.GPUStartTime &&
       finished.GPUEndTime - finished.GPUStartTime > 0.008) {
     _fsrcnnAllowed = NO;
     _fsrcnnBudgetFallback = YES;
+  }
+}
+
+/// Takes in a finished light measurement, for the statistics and the peak tone mapping follows.
+- (void)measured:(id<MTLCommandBuffer>)finished lightSlot:(std::size_t)lightSlot {
+  const std::lock_guard lock(_lock);
+  _lightBufferBusy[lightSlot] = false;
+  if (finished.status != MTLCommandBufferStatusCompleted) {
+    return;
+  }
+  {
+    const auto &sample =
+        *static_cast<const video::LightSample *>(_lightBuffers[lightSlot].contents);
+    if (_measuresLight) {
+      _light.note(sample, _lightHeadroom[lightSlot]);
+    }
+    if (_measuresPeak && sample.samples > 0 && _lightGeneration[lightSlot] == _streamGeneration) {
+      const double now = CACurrentMediaTime();
+      if (_tonePeakSpanStart == 0) {
+        _tonePeakSpanStart = now;
+      } else if (now - _tonePeakSpanStart >= 0.5) {
+        _recentTonePeaks[_recentTonePeakCount % _recentTonePeaks.size()] = _tonePeakSpanTop;
+        _recentTonePeakCount++;
+        _tonePeakSpanStart = now;
+        _tonePeakSpanTop = 0;
+        if (_recentTonePeakCount >= _recentTonePeaks.size()) {
+          _measuredPeakNits =
+              std::max(_measuredPeakNits,
+                       *std::min_element(_recentTonePeaks.begin(), _recentTonePeaks.end()));
+        }
+      }
+      _tonePeakSpanTop =
+          std::max(_tonePeakSpanTop, static_cast<double>(std::bit_cast<float>(sample.tonePeak)));
+    }
   }
 }
 
@@ -1261,6 +1824,12 @@ using TextureCache = Owned<CVMetalTextureCacheRef>;
     result.sessionAbovePercent = _light.sessionAbove();
     result.sessionNearWhitePercent = _light.sessionNearWhite();
     result.markerNits = _light.marker();
+    result.outputPeak = _light.outputPeak();
+    result.maxOutput = _light.maxOutput();
+    result.outputShare = _light.outputShare();
+    result.maxOutputShare = _light.maxOutputShare();
+    result.toneMapHeadroom = _screenHeadroom;
+    result.markerOutput = _light.outputMarker();
     result.markerFollowsPointer = _markerFollowsPointer;
     result.markerVisible = _markerShown || _markerFollowsPointer;
     const video::PresentTimingSummary timing = _presentTiming.summary();
@@ -1272,13 +1841,24 @@ using TextureCache = Owned<CVMetalTextureCacheRef>;
     result.presentIntervals17 = timing.intervals[1];
     result.presentIntervals25 = timing.intervals[2];
     result.presentIntervals33 = timing.intervals[3];
+    result.presentRepeats = timing.repeats;
+    // Without V-Sync frames reach the screen whenever they are ready, so the step says nothing of
+    // its refreshes
+    result.presentShortestStepMilliseconds =
+        _presentationMode.load(std::memory_order_relaxed) == CNPresentationModeImmediate
+            ? 0
+            : timing.shortest_step_ms;
     result.presentQueuedMilliseconds = timing.stages_ms[0];
     result.presentDispatchMilliseconds = timing.stages_ms[1];
     result.presentGPUWaitMilliseconds = timing.stages_ms[2];
     result.presentGPUMilliseconds = timing.stages_ms[3];
     result.presentToScreenMilliseconds = timing.stages_ms[4];
     result.presentTargetMilliseconds = timing.stages_ms[5];
+    result.presentMotionMeanMilliseconds = timing.motion_mean_ms;
+    result.presentMotionP95Milliseconds = timing.motion_p95_ms;
   }
+  result.statisticsOverPicture = _statisticsOverPicture.load(std::memory_order_relaxed);
+  result.windowed = _windowed.load(std::memory_order_relaxed);
   result.presentationFrameRate = self.presentationFrameRate;
   result.presentationMode = self.presentationMode;
   result.width = self.bounds.size.width;

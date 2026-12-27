@@ -231,6 +231,20 @@ import Testing
     #expect(!window.report(stats, controller: "pad", at: 15).message.contains("arrival to screen"))
 }
 
+@Test func streamHealthAddsTheTimeToTheFirstFrameShowingNewMotion() {
+    var window = StreamHealthWindow()
+    var stats = RenderStatistics()
+    stats.presentTiming.sequence = 1
+    stats.presentTiming.meanMilliseconds = 60
+    #expect(!window.report(stats, controller: "pad", at: 5).message.contains("first motion"))
+    stats.presentTiming.sequence = 2
+    stats.presentTiming.firstMotionMeanMilliseconds = 71.25
+    stats.presentTiming.firstMotionP95Milliseconds = 80.5
+    #expect(window.report(stats, controller: "pad", at: 10).message.contains(
+        "first motion mean 71.2 p95 80.5 ms"
+    ))
+}
+
 @Test func streamHealthSaysHowFramesReachTheScreen() {
     var window = StreamHealthWindow()
     var stats = RenderStatistics()
@@ -249,6 +263,15 @@ import Testing
     #expect(!timing.summary.contains("tick to target"))
     timing.stages[5] = 16.1
     #expect(timing.summary.hasSuffix(", tick to target 16.1 ms"))
+}
+
+@Test func frameTimingShowsTheShortestStepOnScreenWhenMeasured() {
+    var timing = PresentTiming()
+    #expect(!timing.summary.contains("shortest step"))
+    timing.shortestStepMilliseconds = 16.7
+    #expect(timing.summary.hasSuffix("; shortest step on screen 16.7 ms"))
+    timing.screenMaximumFPS = 120
+    #expect(timing.summary.hasSuffix("; shortest step on screen 16.7 ms (screen up to 120 Hz)"))
 }
 
 @Test func streamHealthReportsFrameGenerationOnlyWhileItIsOn() {
@@ -278,4 +301,68 @@ import Testing
     stats.frameGenerationSupported = false
     let unsupported = window.report(stats, controller: "pad", at: 10)
     #expect(unsupported.message.contains("frame generation not supported on this device"))
+}
+
+@Test func streamHealthSaysWhenStatisticsOverThePictureMakeTheTimesReadHigher() {
+    var window = StreamHealthWindow()
+    var stats = RenderStatistics()
+    stats.presentation = .immediate
+    #expect(!window.report(stats, controller: "pad", at: 5).message.contains("statistics over the picture"))
+    stats.statisticsOverPicture = true
+    #expect(window.report(stats, controller: "pad", at: 10).message.contains(
+        "frames shown on arrival without V-Sync (statistics over the picture"
+    ))
+    #expect(window.report(stats, controller: "pad", at: 15).message.contains("about 10 ms higher"))
+    stats.presentation = .synced
+    #expect(window.report(stats, controller: "pad", at: 20).message.contains("a few milliseconds higher"))
+    stats.presentation = .paced
+    stats.presentationFrameRate = 60
+    #expect(window.report(stats, controller: "pad", at: 25).message.contains(
+        "paced to refresh ticks at 60 fps (statistics over the picture"
+    ))
+}
+
+@Test func streamHealthSaysWhenAWindowMakesTheTimesReadHigher() {
+    var window = StreamHealthWindow()
+    var stats = RenderStatistics()
+    stats.presentation = .synced
+    #expect(!window.report(stats, controller: "pad", at: 5).message.contains("in a window"))
+    stats.windowed = true
+    stats.statisticsOverPicture = true
+    let message = window.report(stats, controller: "pad", at: 10).message
+    #expect(message.contains("frames shown on arrival at the next refresh (in a window"))
+    #expect(!message.contains("statistics over the picture"))
+}
+
+@Test func streamHealthSaysWhereTheHDRPeakComesFrom() {
+    var window = StreamHealthWindow()
+    var stats = RenderStatistics()
+    stats.toneMapSource = ToneMapSource.measured.rawValue
+    stats.contentPeakNits = 6900
+    #expect(!window.report(stats, controller: "pad", at: 5).message.contains("HDR peak"))
+    stats.perceptualQuantizer = true
+    #expect(window.report(stats, controller: "pad", at: 10).message.contains(
+        "HDR peak 6900 nits, the brightest measured leaving out stray pixels (no HDR metadata in the stream, no "
+            + "SEI messages)"
+    ))
+    stats.seiTypes = [1, 5]
+    #expect(window.report(stats, controller: "pad", at: 12).message.contains(
+        "(no HDR metadata in the stream, SEI message types 1, 5)"
+    ))
+    stats.toneMapSource = ToneMapSource.stream.rawValue
+    stats.contentPeakNits = 1000
+    stats.streamHDRMetadata = 1 | 2
+    #expect(window.report(stats, controller: "pad", at: 15).message.contains(
+        "HDR peak 1000 nits from the stream (HDR metadata in the stream: mastering display and content light "
+            + "level, read from its SEI messages)"
+    ))
+    // Metadata only the decoder attached is metadata too
+    stats.streamHDRMetadata = 4
+    #expect(window.report(stats, controller: "pad", at: 18).message.contains(
+        "HDR peak 1000 nits from the stream (HDR metadata in the stream, attached by the decoder)"
+    ))
+    stats.streamHDRMetadata = 1 | 4
+    #expect(window.report(stats, controller: "pad", at: 21).message.contains(
+        "(HDR metadata in the stream: mastering display, read from its SEI messages and attached by the decoder)"
+    ))
 }

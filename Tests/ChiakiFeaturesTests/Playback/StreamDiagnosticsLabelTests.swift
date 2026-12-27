@@ -35,7 +35,18 @@ private func shown(_ text: LocalizedStringResource) -> String {
     mapped["displayMaximumEDR"] = 3.2
     mapped["toneMapSource"] = 2
     #expect(shown(report(mapped).hdrLongLabel)
-        == "PQ input with EDR active, compressing highlights above the screen for a default 1000 nit peak")
+        == "PQ input with EDR active: nothing above 1000 nits measured, so "
+        + "highlights above the screen are compressed for that peak")
+    mapped["toneMapSource"] = 3
+    mapped["contentPeakNits"] = 6900
+    #expect(shown(report(mapped).hdrLongLabel)
+        == "PQ input with EDR active: compressing highlights above the screen for "
+        + "6900 nits, the brightest measured leaving out stray pixels")
+    mapped["displayMaximumEDR"] = 8
+    mapped["contentPeakNits"] = 1500
+    #expect(shown(report(mapped).hdrLongLabel)
+        == "PQ input with EDR active: tone mapping follows 1500 nits, the brightest "
+        + "measured leaving out stray pixels, which fits the screen")
 }
 
 func diagnosticsReport(
@@ -529,6 +540,62 @@ private func pairs(_ rows: [StreamDiagnosticsReport.Row]) -> [String] {
     let narrow = width(columns: 1)
     #expect(wide >= StreamDiagnosticsPanel.fullCardWidth * 5)
     #expect(narrow <= 420)
+}
+
+@Test func theCountsThePanelLaysOutByMatchWhatItShows() {
+    let plain = diagnosticsReport([:])
+    let both = diagnosticsReport([
+        "pq": true, "lightMeasurements": 200, "lightSeconds": 30, "serverPresent": true,
+        "serverUsedDownKbps": 15200, "serverAvailableDownKbps": 48000
+    ])
+    for report in [plain, both] {
+        #expect(report.fullSectionCount == report.fullSections.count)
+        #expect(StreamDiagnosticsReport.stageCount == report.stages.count)
+    }
+    #expect(both.fullSectionCount == 6)
+}
+
+/// The overlay chooses how many columns fit from these widths instead of laying the panel out at each, so they have
+/// to be the widths the panel actually takes.
+@MainActor @Test func thePanelsWorkedOutWidthIsTheWidthItTakes() {
+    let reports = [
+        diagnosticsReport([:]),
+        diagnosticsReport([
+            "pq": true, "lightMeasurements": 200, "lightSeconds": 30, "serverPresent": true,
+            "serverUsedDownKbps": 15200, "serverAvailableDownKbps": 48000
+        ])
+    ]
+    for report in reports {
+        for level: StreamDiagnosticsAppearance.Level in [.standard, .full] {
+            for floating: StreamDiagnosticsAppearance.Glass? in [nil, .regular] {
+                for columns in [5, 3, 2, 1] {
+                    let panel = StreamDiagnosticsPanel(
+                        report: report,
+                        level: level,
+                        floating: floating,
+                        controls: StreamDiagnosticsControls(
+                            appearance: StreamDiagnosticsAppearance(level: level),
+                            selectLevel: { _ in },
+                            selectGlass: { _ in },
+                            selectLayout: { _ in }
+                        ),
+                        columns: columns
+                    )
+                    let worked = StreamDiagnosticsPanel.width(
+                        columns: columns,
+                        level: level,
+                        sectionCount: report.fullSectionCount,
+                        floating: floating != nil,
+                        short: false
+                    )
+                    #expect(
+                        abs(ImageRenderer(content: panel).uiOrNSImageWidth - worked) < 1,
+                        "\(level) \(String(describing: floating)) \(columns) columns"
+                    )
+                }
+            }
+        }
+    }
 }
 
 private extension ImageRenderer {

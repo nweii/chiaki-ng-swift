@@ -32,8 +32,32 @@ final class NativeStreamPlayer: StreamPlayer {
     /// What a 30 fps stream would bring this console stream, or `nil` where the stream's frame rate cannot be
     /// chosen, as for cloud streams.
     private var thirtyFrameAdvice: ThirtyFrameAdvice?
-    /// The generated rate the player last chose, or `nil` for the fastest.
-    private var chosenGeneratedRate: Int?
+    /// Whether frame generation was turned on in the settings when the picture was last configured, or `nil`
+    /// before it was.
+    private var generatingFrames: Bool?
+    /// What frame generation was last configured for, whose step down is remembered.
+    private var stepDownKey: FrameGenerationMemory.Key?
+    /// The rates this stream was configured with, each noted once as a stream starting with them.
+    private var startedKeys: [FrameGenerationMemory.Key] = []
+    /// How far frame generation stepped down in this stream for each of its rates, kept when they change and
+    /// change back.
+    private var streamStepDowns: [FrameGenerationMemory.Key: Int] = [:]
+    private let frameGenerationMemory = FrameGenerationMemory()
+    /// The picture last configured, to work frame generation out again when the stream's rate changes.
+    private var configuredPicture: ConfiguredPicture?
+    /// The frame rate the stream turned out at, where it differs from the one it was configured for, as a guest
+    /// stream's can; later configurations keep to it.
+    private var streamFrameRate: Int?
+
+    /// What the picture was configured with.
+    private struct ConfiguredPicture {
+        var output: UpscaledOutput
+        var upscaler: VideoUpscaler
+        var nativeHeight: Int
+        var sourceFPS: Int
+        var generated120: Bool
+        var chosen: Bool
+    }
     private var audio3DAvailable = false
     private var outputRoute: AudioOutputWatcher?
     #if os(iOS)
@@ -423,6 +447,9 @@ extension NativeStreamPlayer {
     /// - Parameter tuning: The settings.
     func apply(_ tuning: StreamTuningConfiguration) {
         apply(tuning.adjustments, reduceBanding: tuning.reduceBanding)
+        if let timing = tuning.presentationTiming {
+            apply(timing)
+        }
         native.audioVolume = tuning.volume
         if let chatVolume = tuning.chatVolume {
             native.chatVolume = chatVolume
@@ -434,8 +461,11 @@ extension NativeStreamPlayer {
             upscaler: tuning.upscaler,
             nativeHeight: tuning.nativeHeight,
             sourceFPS: tuning.sourceFPS,
-            generated120: tuning.presentationFrameRate == .generated120 && tuning.frameGenerationAvailable,
-            generatedRate: tuning.generatedFrameRate
+            // Whether the screen shows a generated rate evenly is worked out in configure, for the stream's own
+            // rate, which can differ from the one the tuning was loaded for
+            generated120: tuning.presentationFrameRate == .generated120 && !tuning.hdrRequested
+                && FrameGenerationSupport.available(height: tuning.nativeHeight),
+            chosen: tuning.presentationFrameRate == .generated120
         )
     }
 
@@ -469,7 +499,7 @@ extension NativeStreamPlayer {
             nativeHeight: profile.height,
             sourceFPS: profile.fps,
             generated120: picture.presentationFrameRate == .generated120 && codec != .hevcHDR,
-            generatedRate: picture.generatedFrameRate
+            chosen: picture.presentationFrameRate == .generated120
         )
         @Dependency(\.logger) var logger
         await logger.log(.videoConfigured(
@@ -489,31 +519,40 @@ extension NativeStreamPlayer {
     ///   - upscaler: The upscaler.
     ///   - nativeHeight: The stream's picture height.
     ///   - sourceFPS: The stream's frame rate.
-    ///   - generated120: Whether in-between frames are generated.
-    ///   - generatedRate: The rate chosen for generated frames, or `nil` for the fastest the screen shows evenly.
+    ///   - generated120: Whether in-between frames are generated, at the fastest rate the screen shows evenly.
+    ///   - chosen: Whether frame generation is turned on in the settings, whether or not it can apply here.
     func configure(
         output: UpscaledOutput,
         upscaler: VideoUpscaler,
         nativeHeight: Int,
         sourceFPS: Int = 60,
         generated120: Bool,
-        generatedRate choice: Int? = nil
+        chosen: Bool
     ) {
+        let sourceFPS = streamFrameRate ?? sourceFPS
+        configuredPicture = ConfiguredPicture(
+            output: output,
+            upscaler: upscaler,
+            nativeHeight: nativeHeight,
+            sourceFPS: sourceFPS,
+            generated120: generated120,
+            chosen: chosen
+        )
         let effectiveOutput = output.compatible(with: nativeHeight)
         native.targetOutputHeight = effectiveOutput.height(source: nativeHeight)
         native.sourceFrameRate = sourceFPS
-        let rate = PresentationFrameRate.generatedRate(
-            choice: choice,
-            sourceFPS: sourceFPS,
-            displayMaximum: PlaybackWindowControl.displayMaximumFramesPerSecond
-        )
-        native.frameGenerationRate = rate ?? 0
-        if choice != chosenGeneratedRate {
-            // A rate the player picks is tried again, even after it proved too slow; the screen's rate changing
-            // does not count
-            chosenGeneratedRate = choice
-            native.retryChosenRate()
+        let upscalerName: String? = if effectiveOutput == .disabled {
+            nil
+        } else {
+            String(describing: upscaler)
         }
+        let (rate, key) = configureFrameGeneration(
+            sourceFPS: sourceFPS,
+            nativeHeight: nativeHeight,
+            outputHeight: effectiveOutput.height(source: nativeHeight),
+            upscaler: upscalerName
+        )
+        applyStepDownMemory(for: key, chosen: chosen, generating: generated120 && rate != nil)
         native.frameGenerationEnabled = generated120 && rate != nil
         guard effectiveOutput != .disabled else {
             native.videoUpscaler = .disabled
@@ -524,6 +563,126 @@ extension NativeStreamPlayer {
             native.videoUpscaler = .metalFX
         case .advancedSpatial:
             native.videoUpscaler = .advancedSpatial
+        }
+    }
+
+    /// Works out the generated rate, the slower one stepping down goes to, and the step down remembered for them.
+    ///
+    /// - Parameters:
+    ///   - sourceFPS: The stream's frame rate.
+    ///   - nativeHeight: The stream's picture height.
+    ///   - outputHeight: The upscaled output height, or the picture height when not upscaled.
+    ///   - upscaler: The upscaler's name, or `nil` when not upscaled.
+    /// - Returns: The generated rate, or `nil` when the screen shows none evenly, and what a step down for it is
+    ///   remembered under.
+    private func configureFrameGeneration(
+        sourceFPS: Int,
+        nativeHeight: Int,
+        outputHeight: Int,
+        upscaler: String?
+    ) -> (rate: Int?, key: FrameGenerationMemory.Key?) {
+        native.sourceFrameRateChanged = { [weak self] frameRate in
+            MainActor.assumeIsolated {
+                // A stream that turns out at another rate, as a guest stream can, works its rates, fallback and
+                // remembered step down out again for the rate it has
+                guard let self, let picture = self.configuredPicture, picture.sourceFPS != frameRate else {
+                    return
+                }
+                self.streamFrameRate = frameRate
+                self.configure(
+                    output: picture.output,
+                    upscaler: picture.upscaler,
+                    nativeHeight: picture.nativeHeight,
+                    sourceFPS: frameRate,
+                    generated120: picture.generated120,
+                    chosen: picture.chosen
+                )
+            }
+        }
+        let rates = PresentationFrameRate.generatedRates(
+            sourceFPS: sourceFPS,
+            displayMaximum: PlaybackWindowControl.displayMaximumFramesPerSecond
+        )
+        let rate = rates.last
+        native.frameGenerationRate = rate ?? 0
+        // Stepping down goes to the next slower rate the screen shows evenly, if there is one
+        native.frameGenerationFallbackRate = rates.dropLast().last ?? 0
+        let key = rate.map { rate in
+            FrameGenerationMemory.Key(
+                sourceFPS: sourceFPS,
+                rate: rate,
+                height: nativeHeight,
+                outputHeight: outputHeight,
+                upscaler: upscaler,
+                fallbackRate: rates.dropLast().last ?? 0
+            )
+        }
+        return (rate, key)
+    }
+
+    /// Starts from the step down remembered for the rates, and remembers the ones this stream makes.
+    ///
+    /// - Parameters:
+    ///   - key: What a step down is remembered under, or `nil` when no rate is generated.
+    ///   - chosen: Whether frame generation is turned on in the settings.
+    ///   - generating: Whether frames are generated, as they are not for HDR or a height the device cannot
+    ///     generate.
+    private func applyStepDownMemory(for key: FrameGenerationMemory.Key?, chosen: Bool, generating: Bool) {
+        if chosen, generatingFrames == false {
+            // Turning frame generation on during a stream tries the fastest rate again, even after it proved too
+            // slow here before
+            if let key {
+                frameGenerationMemory.forget(key)
+            }
+            streamStepDowns = [:]
+            native.rememberedStepDown = 0
+        } else if key != stepDownKey {
+            // A stream, or a new screen or picture size, starts from what proved too slow for it before, in
+            // earlier streams or earlier in this one
+            native.rememberedStepDown = key.map {
+                max(frameGenerationMemory.stepDown(for: $0), streamStepDowns[$0] ?? 0)
+            } ?? 0
+        }
+        // Only a stream that shows generated frames counts toward two in a row, once they are shown: not a launch
+        // that never connects, or rates configured and left before any frame was generated
+        if generating, let key, !startedKeys.contains(key) {
+            native.frameGenerationStarted = { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, self.stepDownKey == key, !self.startedKeys.contains(key) else {
+                        return
+                    }
+                    self.startedKeys.append(key)
+                    self.frameGenerationMemory.streamStarted(for: key)
+                }
+            }
+        } else {
+            native.frameGenerationStarted = nil
+        }
+        stepDownKey = key
+        generatingFrames = chosen
+        // A step down is filed under what was configured when it was set up, not what is configured once the
+        // report arrives
+        let memory = frameGenerationMemory
+        native.frameGenerationSteppedDown = key.map { key in
+            { [weak self, weak native] stepDown in
+                // Only for the stream rate it was set up for: a guest stream can turn out at another rate
+                guard native?.sourceFrameRate == key.sourceFPS else {
+                    return
+                }
+                MainActor.assumeIsolated {
+                    guard let self else {
+                        return
+                    }
+                    self.streamStepDowns[key] = max(self.streamStepDowns[key] ?? 0, stepDown)
+                    // Stepping down before a generated frame was shown on time still makes this a stream for
+                    // these rates
+                    if !self.startedKeys.contains(key) {
+                        self.startedKeys.append(key)
+                        memory.streamStarted(for: key)
+                    }
+                    memory.remember(stepDown, for: key)
+                }
+            }
         }
     }
 
@@ -583,6 +742,27 @@ extension NativeStreamPlayer {
         }
     }
 
+    /// Tells the player where the statistics show, drawing them into the picture when asked to.
+    ///
+    /// - Parameter placement: Where they show.
+    /// - Returns: Whether they are drawn into the picture; when asked to but not, they show over it instead.
+    func applyStatistics(_ placement: StreamStatisticsPlacement) -> Bool {
+        switch placement {
+        case .hidden:
+            native.statisticsOverPicture = false
+            native.setStatisticsImage(nil, windowFrame: .null)
+            return false
+        case .overPicture:
+            native.statisticsOverPicture = true
+            native.setStatisticsImage(nil, windowFrame: .null)
+            return false
+        case let .inPicture(image, frame):
+            let drawn = native.setStatisticsImage(image, windowFrame: frame)
+            native.statisticsOverPicture = !drawn
+            return drawn
+        }
+    }
+
     private func applySoundRendering() {
         let rendering = spatialAudio.rendering(
             for: AudioOutputs.kind(device: native.audioOutputDevice),
@@ -622,11 +802,15 @@ extension NativeStreamPlayer {
             Int(surface.presentIntervals8), Int(surface.presentIntervals17),
             Int(surface.presentIntervals25), Int(surface.presentIntervals33)
         ]
+        statistics.presentTiming.repeats = Int(surface.presentRepeats)
+        statistics.presentTiming.shortestStepMilliseconds = surface.presentShortestStepMilliseconds
         statistics.presentTiming.stages = [
             surface.presentQueuedMilliseconds, surface.presentDispatchMilliseconds,
             surface.presentGPUWaitMilliseconds, surface.presentGPUMilliseconds,
             surface.presentToScreenMilliseconds, surface.presentTargetMilliseconds
         ]
+        statistics.presentTiming.firstMotionMeanMilliseconds = surface.presentMotionMeanMilliseconds
+        statistics.presentTiming.firstMotionP95Milliseconds = surface.presentMotionP95Milliseconds
         statistics.gpuError = surface.gpuError
         statistics.spatialUpscaling = surface.spatialUpscaling.boolValue
         statistics.advancedSpatial = surface.advancedSpatial.boolValue
@@ -641,25 +825,44 @@ extension NativeStreamPlayer {
         statistics.layerHDR = surface.layerHDR.boolValue
         statistics.toneMapSource = surface.toneMapSource.rawValue
         statistics.contentPeakNits = surface.contentPeakNits
+        statistics.streamHDRMetadata = Int(surface.streamHDRMetadata)
+        let words = [surface.seiTypes.0, surface.seiTypes.1, surface.seiTypes.2, surface.seiTypes.3]
+        statistics.seiTypes = (0 ..< 256).filter { words[$0 / 64] & (1 << UInt64($0 % 64)) != 0 }
         statistics.referenceWhiteNits = surface.referenceWhiteNits
         statistics.gpuMilliseconds = surface.gpuMilliseconds
         statistics.presentationFrameRate = surface.presentationFrameRate
         statistics.presentation = PresentationTiming(rawValue: surface.presentationMode) ?? .synced
+        statistics.statisticsOverPicture = surface.statisticsOverPicture.boolValue
+        statistics.windowed = surface.windowed.boolValue
         statistics.displayMaximumFPS = surface.displayMaximumFPS
+        statistics.presentTiming.screenMaximumFPS = surface.displayMaximumFPS
         statistics.displayMaximumEDR = surface.displayMaximumEDR
+        statistics.toneMapHeadroom = surface.toneMapHeadroom
         statistics.displayPotentialEDR = surface.displayPotentialEDR
-        statistics.light.measurements = Int(surface.lightMeasurements)
-        statistics.light.seconds = surface.lightSeconds
-        statistics.light.peakNits = surface.lightPeakNits
-        statistics.light.averageNits = surface.lightAverageNits
-        statistics.light.abovePercent = surface.lightAbovePercent
-        statistics.light.maxCLL = surface.maxCLL
-        statistics.light.maxFALL = surface.maxFALL
-        statistics.light.sessionAbovePercent = surface.sessionAbovePercent
-        statistics.light.sessionNearWhitePercent = surface.sessionNearWhitePercent
-        statistics.light.markerNits = surface.markerNits
-        statistics.light.markerFollowsPointer = surface.markerFollowsPointer.boolValue
-        statistics.light.markerVisible = surface.markerVisible.boolValue
+        statistics.light = light(of: surface)
+    }
+
+    /// The light levels the surface measured, in the stream and on the screen.
+    private static func light(of surface: CNSurfaceStatistics) -> StreamLightLevels {
+        var light = StreamLightLevels()
+        light.measurements = Int(surface.lightMeasurements)
+        light.seconds = surface.lightSeconds
+        light.peakNits = surface.lightPeakNits
+        light.averageNits = surface.lightAverageNits
+        light.abovePercent = surface.lightAbovePercent
+        light.maxCLL = surface.maxCLL
+        light.maxFALL = surface.maxFALL
+        light.sessionAbovePercent = surface.sessionAbovePercent
+        light.sessionNearWhitePercent = surface.sessionNearWhitePercent
+        light.markerNits = surface.markerNits
+        light.outputPeak = surface.outputPeak
+        light.maxOutput = surface.maxOutput
+        light.markerOutput = surface.markerOutput
+        light.outputShare = surface.outputShare
+        light.maxOutputShare = surface.maxOutputShare
+        light.markerFollowsPointer = surface.markerFollowsPointer.boolValue
+        light.markerVisible = surface.markerVisible.boolValue
+        return light
     }
 
     private static func read(_ requested: CNRequestedStream, into statistics: inout RenderStatistics) {
