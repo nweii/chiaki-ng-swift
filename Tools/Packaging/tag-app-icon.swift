@@ -91,7 +91,7 @@ guard let letters = outline.copy(using: &placement) else {
 }
 let labelImage = """
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
-  <path fill="#CDDC28" d="\(svgData(letters))"/>
+  <path fill="#C8E034" d="\(svgData(letters))"/>
 </svg>
 
 """
