@@ -124,11 +124,10 @@ for group in groups.indices {
     groups[group]["layers"] = layers
 }
 // The system lights each group as one piece of glass, so the label needs its own to leave the artwork's shading alone.
-// An icon can have four groups. The back two, the cross and the square, share a row and don't overlap, so they can
-// share one.
+// An icon can have four groups. The front two, the circle and the waves, don't overlap, so they can share one.
 if groups.count == 4 {
-    let back = groups.removeLast()
-    groups[2]["layers"] = (groups[2]["layers"] as? [[String: Any]] ?? []) + (back["layers"] as? [[String: Any]] ?? [])
+    let front = groups.removeFirst()
+    groups[0]["layers"] = (front["layers"] as? [[String: Any]] ?? []) + (groups[0]["layers"] as? [[String: Any]] ?? [])
 }
 var labelGroup = groups[0]
 labelGroup["name"] = "Label"
