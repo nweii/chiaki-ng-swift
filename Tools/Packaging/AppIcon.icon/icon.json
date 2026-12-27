@@ -15,8 +15,8 @@
           "position" : {
             "scale" : 1,
             "translation-in-points" : [
-              0,
-              -17
+              8,
+              -29
             ]
           }
         },
@@ -34,8 +34,8 @@
           "position" : {
             "scale" : 1,
             "translation-in-points" : [
-              0,
-              -30
+              8,
+              -42
             ]
           }
         }
@@ -67,8 +67,8 @@
           "position" : {
             "scale" : 1,
             "translation-in-points" : [
-              0,
-              -30
+              8,
+              -42
             ]
           }
         }
@@ -100,8 +100,8 @@
           "position" : {
             "scale" : 1,
             "translation-in-points" : [
-              0,
-              9
+              8,
+              -3
             ]
           }
         }
@@ -133,8 +133,8 @@
           "position" : {
             "scale" : 1,
             "translation-in-points" : [
-              0,
-              9
+              8,
+              -3
             ]
           }
         }
