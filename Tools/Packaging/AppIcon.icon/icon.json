@@ -19,21 +19,7 @@
               -17
             ]
           }
-        }
-      ],
-      "name" : "Circle",
-      "shadow" : {
-        "kind" : "layer-color",
-        "opacity" : 0.33
-      },
-      "specular" : true,
-      "translucency" : {
-        "enabled" : true,
-        "value" : 0.4
-      }
-    },
-    {
-      "layers" : [
+        },
         {
           "fill-specializations" : [
             {
@@ -54,7 +40,7 @@
           }
         }
       ],
-      "name" : "Waves",
+      "name" : "Circle and waves",
       "shadow" : {
         "kind" : "layer-color",
         "opacity" : 0.33
@@ -118,7 +104,21 @@
               9
             ]
           }
-        },
+        }
+      ],
+      "name" : "Cross",
+      "shadow" : {
+        "kind" : "layer-color",
+        "opacity" : 0.33
+      },
+      "specular" : true,
+      "translucency" : {
+        "enabled" : true,
+        "value" : 0.4
+      }
+    },
+    {
+      "layers" : [
         {
           "fill-specializations" : [
             {
@@ -139,7 +139,7 @@
           }
         }
       ],
-      "name" : "Cross and square",
+      "name" : "Square",
       "shadow" : {
         "kind" : "layer-color",
         "opacity" : 0.33
